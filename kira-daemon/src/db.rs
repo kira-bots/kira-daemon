@@ -100,10 +100,36 @@ pub struct RoutineRow {
     pub last_action_summary: Option<String>,
     #[serde(default)]
     pub last_output_summary: Option<String>,
+    /// Notification priority: `"high"` | `"medium"` | `"low"` (default `"medium"`).
+    #[serde(default = "default_routine_priority")]
+    pub priority: String,
+    /// Maximum execution history rows kept in SQLite for this schedule (default 50).
+    #[serde(default = "default_max_stored_runs")]
+    pub max_stored_runs: i64,
 }
 
 pub fn default_routine_notify_policy() -> String {
     "every_run".to_string()
+}
+
+pub fn default_routine_priority() -> String {
+    "medium".to_string()
+}
+
+pub fn default_max_stored_runs() -> i64 {
+    50
+}
+
+pub fn normalize_routine_priority(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => "high",
+        "low" => "low",
+        _ => "medium",
+    }
+}
+
+pub fn clamp_max_stored_runs(n: i64) -> i64 {
+    n.clamp(1, 1000)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +141,10 @@ pub struct ScheduledOccurrenceRow {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub raw_output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +349,14 @@ enum DbCommand {
         updated_at: i64,
         reply: oneshot::Sender<Result<bool, DbError>>,
     },
+    SetRoutineSettings {
+        routine_id: String,
+        priority: Option<String>,
+        notify_policy: Option<String>,
+        max_stored_runs: Option<i64>,
+        updated_at: i64,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
     ListRoutines {
         only_enabled: bool,
         reply: oneshot::Sender<Result<Vec<RoutineRow>, DbError>>,
@@ -337,12 +375,25 @@ enum DbCommand {
         started_at: Option<i64>,
         finished_at: Option<i64>,
         last_error: Option<String>,
+        summary: Option<String>,
+        raw_output: Option<String>,
         reply: oneshot::Sender<Result<(), DbError>>,
     },
     ListOccurrencesForRoutine {
         routine_id: String,
         limit: i64,
         reply: oneshot::Sender<Result<Vec<ScheduledOccurrenceRow>, DbError>>,
+    },
+    ListOccurrencesForRoutinePaged {
+        routine_id: String,
+        limit: i64,
+        offset: i64,
+        reply: oneshot::Sender<Result<(Vec<ScheduledOccurrenceRow>, i64), DbError>>,
+    },
+    PruneOccurrencesForRoutine {
+        routine_id: String,
+        max_keep: i64,
+        reply: oneshot::Sender<Result<usize, DbError>>,
     },
     LastScheduledForRoutine {
         routine_id: String,
@@ -698,6 +749,25 @@ impl DaemonDb {
         .await
     }
 
+    pub async fn set_routine_settings(
+        &self,
+        routine_id: String,
+        priority: Option<String>,
+        notify_policy: Option<String>,
+        max_stored_runs: Option<i64>,
+        updated_at: i64,
+    ) -> Result<bool, DbError> {
+        self.call(|reply| DbCommand::SetRoutineSettings {
+            routine_id,
+            priority,
+            notify_policy,
+            max_stored_runs,
+            updated_at,
+            reply,
+        })
+        .await
+    }
+
     pub async fn list_routines(&self, only_enabled: bool) -> Result<Vec<RoutineRow>, DbError> {
         self.call(|reply| DbCommand::ListRoutines {
             only_enabled,
@@ -724,12 +794,37 @@ impl DaemonDb {
         finished_at: Option<i64>,
         last_error: Option<String>,
     ) -> Result<(), DbError> {
+        self.update_occurrence_outcome(
+            occurrence_id,
+            status,
+            started_at,
+            finished_at,
+            last_error,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_occurrence_outcome(
+        &self,
+        occurrence_id: String,
+        status: String,
+        started_at: Option<i64>,
+        finished_at: Option<i64>,
+        last_error: Option<String>,
+        summary: Option<String>,
+        raw_output: Option<String>,
+    ) -> Result<(), DbError> {
         self.call(|reply| DbCommand::UpdateOccurrenceStatus {
             occurrence_id,
             status,
             started_at,
             finished_at,
             last_error,
+            summary,
+            raw_output,
             reply,
         })
         .await
@@ -743,6 +838,34 @@ impl DaemonDb {
         self.call(|reply| DbCommand::ListOccurrencesForRoutine {
             routine_id,
             limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_occurrences_for_routine_paged(
+        &self,
+        routine_id: String,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<ScheduledOccurrenceRow>, i64), DbError> {
+        self.call(|reply| DbCommand::ListOccurrencesForRoutinePaged {
+            routine_id,
+            limit,
+            offset,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn prune_occurrences_for_routine(
+        &self,
+        routine_id: String,
+        max_keep: i64,
+    ) -> Result<usize, DbError> {
+        self.call(|reply| DbCommand::PruneOccurrencesForRoutine {
+            routine_id,
+            max_keep,
             reply,
         })
         .await
@@ -1219,6 +1342,10 @@ fn configure_and_migrate(
         "ALTER TABLE routines ADD COLUMN last_action_at INTEGER",
         "ALTER TABLE routines ADD COLUMN last_action_summary TEXT",
         "ALTER TABLE routines ADD COLUMN last_output_summary TEXT",
+        "ALTER TABLE routines ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'",
+        "ALTER TABLE routines ADD COLUMN max_stored_runs INTEGER NOT NULL DEFAULT 50",
+        "ALTER TABLE scheduled_occurrence ADD COLUMN summary TEXT",
+        "ALTER TABLE scheduled_occurrence ADD COLUMN raw_output TEXT",
         "ALTER TABLE chat_sync_events ADD COLUMN usage_json TEXT",
         "ALTER TABLE chat_sync_events ADD COLUMN steps INTEGER",
         "ALTER TABLE chat_sync_events ADD COLUMN tool_events_json TEXT",
@@ -1453,15 +1580,22 @@ fn handle_command(
             } else {
                 routine.notify_policy
             };
+            let priority = normalize_routine_priority(&routine.priority).to_string();
+            let max_stored_runs = clamp_max_stored_runs(if routine.max_stored_runs <= 0 {
+                default_max_stored_runs()
+            } else {
+                routine.max_stored_runs
+            });
             let res = conn
                 .execute(
                     "INSERT INTO routines(
                         routine_id, space_id, origin_chat_id, name, cron_expr, timezone, missed_policy,
                         steps_json, enabled, updated_at, last_run_at, last_status, last_error,
                         notify_policy, run_count, noop_count, action_count, last_noop_at,
-                        last_noop_summary, last_action_at, last_action_summary, last_output_summary
+                        last_noop_summary, last_action_at, last_action_summary, last_output_summary,
+                        priority, max_stored_runs
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                      ON CONFLICT(routine_id) DO UPDATE SET
                         space_id = excluded.space_id,
                         origin_chat_id = COALESCE(excluded.origin_chat_id, routines.origin_chat_id),
@@ -1483,7 +1617,9 @@ fn handle_command(
                         last_noop_summary = COALESCE(excluded.last_noop_summary, routines.last_noop_summary),
                         last_action_at = COALESCE(excluded.last_action_at, routines.last_action_at),
                         last_action_summary = COALESCE(excluded.last_action_summary, routines.last_action_summary),
-                        last_output_summary = COALESCE(excluded.last_output_summary, routines.last_output_summary)",
+                        last_output_summary = COALESCE(excluded.last_output_summary, routines.last_output_summary),
+                        priority = excluded.priority,
+                        max_stored_runs = excluded.max_stored_runs",
                     params![
                         routine.routine_id,
                         routine.space_id,
@@ -1507,6 +1643,8 @@ fn handle_command(
                         routine.last_action_at,
                         routine.last_action_summary,
                         routine.last_output_summary,
+                        priority,
+                        max_stored_runs,
                     ],
                 )
                 .map(|_| ())
@@ -1595,6 +1733,30 @@ fn handle_command(
                 .map_err(DbError::from);
             let _ = reply.send(res);
         }
+        DbCommand::SetRoutineSettings {
+            routine_id,
+            priority,
+            notify_policy,
+            max_stored_runs,
+            updated_at,
+            reply,
+        } => {
+            let norm_priority = priority.as_deref().map(normalize_routine_priority);
+            let clamped_runs = max_stored_runs.map(clamp_max_stored_runs);
+            let res = conn
+                .execute(
+                    "UPDATE routines
+                     SET priority = COALESCE(?1, priority),
+                         notify_policy = COALESCE(?2, notify_policy),
+                         max_stored_runs = COALESCE(?3, max_stored_runs),
+                         updated_at = ?4
+                     WHERE routine_id = ?5",
+                    params![norm_priority, notify_policy, clamped_runs, updated_at, routine_id],
+                )
+                .map(|n| n > 0)
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
         DbCommand::ListRoutines {
             only_enabled,
             reply,
@@ -1604,13 +1766,15 @@ fn handle_command(
                     "SELECT routine_id, space_id, origin_chat_id, name, cron_expr, timezone, missed_policy,
                             steps_json, enabled, updated_at, last_run_at, last_status, last_error,
                             notify_policy, run_count, noop_count, action_count, last_noop_at,
-                            last_noop_summary, last_action_at, last_action_summary, last_output_summary
+                            last_noop_summary, last_action_at, last_action_summary, last_output_summary,
+                            priority, max_stored_runs
                      FROM routines WHERE enabled = 1 ORDER BY updated_at DESC"
                 } else {
                     "SELECT routine_id, space_id, origin_chat_id, name, cron_expr, timezone, missed_policy,
                             steps_json, enabled, updated_at, last_run_at, last_status, last_error,
                             notify_policy, run_count, noop_count, action_count, last_noop_at,
-                            last_noop_summary, last_action_at, last_action_summary, last_output_summary
+                            last_noop_summary, last_action_at, last_action_summary, last_output_summary,
+                            priority, max_stored_runs
                      FROM routines ORDER BY updated_at DESC"
                 };
                 let mut stmt = conn.prepare(sql)?;
@@ -1641,6 +1805,14 @@ fn handle_command(
                         last_action_at: r.get(19)?,
                         last_action_summary: r.get(20)?,
                         last_output_summary: r.get(21)?,
+                        priority: r
+                            .get::<_, Option<String>>(22)?
+                            .map(|s| normalize_routine_priority(&s).to_string())
+                            .unwrap_or_else(default_routine_priority),
+                        max_stored_runs: clamp_max_stored_runs(
+                            r.get::<_, Option<i64>>(23)?
+                                .unwrap_or_else(default_max_stored_runs),
+                        ),
                     })
                 })?;
                 let mut out = Vec::new();
@@ -1664,8 +1836,8 @@ fn handle_command(
         DbCommand::EnsureOccurrence { occ, reply } => {
             let res = conn
                 .execute(
-                    "INSERT OR IGNORE INTO scheduled_occurrence(occurrence_id, routine_id, scheduled_for_ms, status, started_at, finished_at, last_error)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT OR IGNORE INTO scheduled_occurrence(occurrence_id, routine_id, scheduled_for_ms, status, started_at, finished_at, last_error, summary, raw_output)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         occ.occurrence_id,
                         occ.routine_id,
@@ -1673,7 +1845,9 @@ fn handle_command(
                         occ.status,
                         occ.started_at,
                         occ.finished_at,
-                        occ.last_error
+                        occ.last_error,
+                        occ.summary,
+                        occ.raw_output,
                     ],
                 )
                 .map(|n| n > 0)
@@ -1686,6 +1860,8 @@ fn handle_command(
             started_at,
             finished_at,
             last_error,
+            summary,
+            raw_output,
             reply,
         } => {
             let res = conn
@@ -1694,9 +1870,19 @@ fn handle_command(
                      SET status = ?1,
                          started_at = COALESCE(?2, started_at),
                          finished_at = COALESCE(?3, finished_at),
-                         last_error = ?4
-                     WHERE occurrence_id = ?5",
-                    params![status, started_at, finished_at, last_error, occurrence_id],
+                         last_error = ?4,
+                         summary = COALESCE(?5, summary),
+                         raw_output = COALESCE(?6, raw_output)
+                     WHERE occurrence_id = ?7",
+                    params![
+                        status,
+                        started_at,
+                        finished_at,
+                        last_error,
+                        summary,
+                        raw_output,
+                        occurrence_id
+                    ],
                 )
                 .map(|_| ())
                 .map_err(DbError::from);
@@ -1709,11 +1895,11 @@ fn handle_command(
         } => {
             let res = (|| -> Result<Vec<ScheduledOccurrenceRow>, DbError> {
                 let mut stmt = conn.prepare(
-                    "SELECT occurrence_id, routine_id, scheduled_for_ms, status, started_at, finished_at, last_error
+                    "SELECT occurrence_id, routine_id, scheduled_for_ms, status, started_at, finished_at, last_error, summary, raw_output
                      FROM scheduled_occurrence WHERE routine_id = ?1
-                     ORDER BY scheduled_for_ms DESC LIMIT ?2",
+                     ORDER BY scheduled_for_ms DESC, rowid DESC LIMIT ?2",
                 )?;
-                let rows = stmt.query_map(params![routine_id, limit], |r| {
+                let rows = stmt.query_map(params![routine_id, limit.clamp(1, 500)], |r| {
                     Ok(ScheduledOccurrenceRow {
                         occurrence_id: r.get(0)?,
                         routine_id: r.get(1)?,
@@ -1722,6 +1908,8 @@ fn handle_command(
                         started_at: r.get(4)?,
                         finished_at: r.get(5)?,
                         last_error: r.get(6)?,
+                        summary: r.get(7)?,
+                        raw_output: r.get(8)?,
                     })
                 })?;
                 let mut out = Vec::new();
@@ -1730,6 +1918,68 @@ fn handle_command(
                 }
                 Ok(out)
             })();
+            let _ = reply.send(res);
+        }
+        DbCommand::ListOccurrencesForRoutinePaged {
+            routine_id,
+            limit,
+            offset,
+            reply,
+        } => {
+            let res = (|| -> Result<(Vec<ScheduledOccurrenceRow>, i64), DbError> {
+                let total: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM scheduled_occurrence WHERE routine_id = ?1",
+                    params![routine_id],
+                    |r| r.get(0),
+                )?;
+                let mut stmt = conn.prepare(
+                    "SELECT occurrence_id, routine_id, scheduled_for_ms, status, started_at, finished_at, last_error, summary, raw_output
+                     FROM scheduled_occurrence WHERE routine_id = ?1
+                     ORDER BY scheduled_for_ms DESC, rowid DESC LIMIT ?2 OFFSET ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![routine_id, limit.clamp(1, 100), offset.max(0)],
+                    |r| {
+                        Ok(ScheduledOccurrenceRow {
+                            occurrence_id: r.get(0)?,
+                            routine_id: r.get(1)?,
+                            scheduled_for_ms: r.get(2)?,
+                            status: r.get(3)?,
+                            started_at: r.get(4)?,
+                            finished_at: r.get(5)?,
+                            last_error: r.get(6)?,
+                            summary: r.get(7)?,
+                            raw_output: r.get(8)?,
+                        })
+                    },
+                )?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok((out, total))
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::PruneOccurrencesForRoutine {
+            routine_id,
+            max_keep,
+            reply,
+        } => {
+            let keep = clamp_max_stored_runs(max_keep);
+            let res = conn
+                .execute(
+                    "DELETE FROM scheduled_occurrence
+                     WHERE routine_id = ?1
+                       AND occurrence_id NOT IN (
+                           SELECT occurrence_id FROM scheduled_occurrence
+                           WHERE routine_id = ?1
+                           ORDER BY scheduled_for_ms DESC, rowid DESC
+                           LIMIT ?2
+                       )",
+                    params![routine_id, keep],
+                )
+                .map_err(DbError::from);
             let _ = reply.send(res);
         }
         DbCommand::LastScheduledForRoutine { routine_id, reply } => {

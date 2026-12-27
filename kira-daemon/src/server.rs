@@ -106,6 +106,8 @@ impl AppState {
             "routines.validate".to_string(),
             "routines.noop_gating".to_string(),
             "routines.control".to_string(),
+            "schedules.priority".to_string(),
+            "schedules.history_paged".to_string(),
             "turns.long_horizon".to_string(),
             "mcp.stdio".to_string(),
             "mcp.http".to_string(),
@@ -1262,6 +1264,20 @@ async fn dispatch_rpc(
                 _ if is_recurring_script => "action_or_error".to_string(),
                 _ => "every_run".to_string(),
             };
+            let priority = params
+                .get("priority")
+                .or_else(|| params.get("notification_priority"))
+                .or_else(|| params.get("notificationPriority"))
+                .and_then(Value::as_str)
+                .map(crate::db::normalize_routine_priority)
+                .unwrap_or("medium")
+                .to_string();
+            let max_stored_runs = params
+                .get("max_stored_runs")
+                .or_else(|| params.get("maxStoredRuns"))
+                .and_then(Value::as_i64)
+                .map(crate::db::clamp_max_stored_runs)
+                .unwrap_or_else(crate::db::default_max_stored_runs);
             state
                 .db
                 .upsert_routine(RoutineRow {
@@ -1287,6 +1303,8 @@ async fn dispatch_rpc(
                     last_action_at: None,
                     last_action_summary: None,
                     last_output_summary: None,
+                    priority: priority.clone(),
+                    max_stored_runs,
                 })
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
@@ -1294,6 +1312,8 @@ async fn dispatch_rpc(
                 "routineId": routine_id,
                 "originChatId": origin_chat_id,
                 "notifyPolicy": notify_policy,
+                "priority": priority,
+                "maxStoredRuns": max_stored_runs,
                 "saved": true
             }))
         }
@@ -1349,6 +1369,71 @@ async fn dispatch_rpc(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             Ok(json!({ "routineId": routine_id, "notifyPolicy": normalized, "updated": updated }))
         }
+        "routines.update_settings" => {
+            let routine_id = required_str(&params, "routine_id", "routineId")?;
+            let priority = params
+                .get("priority")
+                .or_else(|| params.get("notification_priority"))
+                .or_else(|| params.get("notificationPriority"))
+                .and_then(Value::as_str)
+                .map(|raw| {
+                    let lower = raw.trim().to_ascii_lowercase();
+                    match lower.as_str() {
+                        "high" | "medium" | "low" => Ok(lower),
+                        _ => Err((
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "priority must be high, medium, or low".into(),
+                        )),
+                    }
+                })
+                .transpose()?;
+            let notify_policy = params
+                .get("notify_policy")
+                .or_else(|| params.get("notifyPolicy"))
+                .or_else(|| params.get("notify_on"))
+                .and_then(Value::as_str)
+                .map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                    "action_or_error" | "action_only" => Ok("action_or_error".to_string()),
+                    "every_run" => Ok("every_run".to_string()),
+                    "errors_only" => Ok("errors_only".to_string()),
+                    _ => Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "notify_policy must be action_or_error, every_run, or errors_only".into(),
+                    )),
+                })
+                .transpose()?;
+            let max_stored_runs = params
+                .get("max_stored_runs")
+                .or_else(|| params.get("maxStoredRuns"))
+                .and_then(Value::as_i64)
+                .map(crate::db::clamp_max_stored_runs);
+            let updated = state
+                .db
+                .set_routine_settings(
+                    routine_id.to_string(),
+                    priority.clone(),
+                    notify_policy.clone(),
+                    max_stored_runs,
+                    now_unix_millis(),
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            if let Some(keep) = max_stored_runs {
+                let _ = state
+                    .db
+                    .prune_occurrences_for_routine(routine_id.to_string(), keep)
+                    .await;
+            }
+            Ok(json!({
+                "routineId": routine_id,
+                "priority": priority,
+                "notifyPolicy": notify_policy,
+                "maxStoredRuns": max_stored_runs,
+                "updated": updated
+            }))
+        }
         "routines.delete" => {
             let routine_id = required_str(&params, "routine_id", "routineId")?;
             let deleted = state
@@ -1360,13 +1445,32 @@ async fn dispatch_rpc(
         }
         "routines.occurrences" => {
             let routine_id = required_str(&params, "routine_id", "routineId")?;
-            let limit = params.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
-            let rows = state
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(20)
+                .clamp(1, 100);
+            let offset = params
+                .get("offset")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            let (rows, total) = state
                 .db
-                .list_occurrences_for_routine(routine_id.to_string(), limit)
+                .list_occurrences_for_routine_paged(routine_id.to_string(), limit, offset)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-            Ok(json!({ "occurrences": rows }))
+            let fetched = rows.len() as i64;
+            let next_offset = offset + fetched;
+            let has_more = next_offset < total;
+            Ok(json!({
+                "occurrences": rows,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "hasMore": has_more,
+                "nextOffset": if has_more { Some(next_offset) } else { None::<i64> },
+            }))
         }
         "routines.trigger_now" => {
             let routine_id = required_str(&params, "routine_id", "routineId")?;
@@ -1397,6 +1501,8 @@ async fn dispatch_rpc(
                     started_at: None,
                     finished_at: None,
                     last_error: None,
+                    summary: None,
+                    raw_output: None,
                 })
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
@@ -1886,6 +1992,7 @@ async fn dispatch_rpc(
                     effect_id: None,
                     deep_link,
                     force_immediate,
+                    priority: None,
                 })
                 .await;
             Ok(json!({
@@ -2730,6 +2837,7 @@ async fn handle_approval_decision(
                 effect_id: Some(settled.effect_id.clone()),
                 deep_link: "kira://inbox".to_string(),
                 force_immediate: false,
+                priority: None,
             })
             .await;
     }

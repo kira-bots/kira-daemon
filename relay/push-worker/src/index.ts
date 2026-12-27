@@ -624,11 +624,27 @@ export async function handleRequest(
       }
     }
 
+    const rawPriority = typeof body.priority === "string" ? body.priority.trim().toLowerCase() : "";
+    const priority: "high" | "medium" | "low" | undefined =
+      rawPriority === "high" || rawPriority === "medium" || rawPriority === "low" ? rawPriority : undefined;
     const rawSound = typeof body.sound === "string" ? body.sound.trim() : "";
-    const sound = /^[A-Za-z0-9._-]{1,64}$/.test(rawSound) ? rawSound : "kira_chime.caf";
+    const explicitSilent = body.sound === null || (typeof body.sound === "string" && rawSound === "") || priority === "low";
+    const sound: string | undefined = explicitSilent
+      ? undefined
+      : /^[A-Za-z0-9._-]{1,64}$/.test(rawSound)
+        ? rawSound
+        : priority === "medium"
+          ? "default"
+          : "kira_chime.caf";
     const rawLevel = typeof body.interruption_level === "string" ? body.interruption_level.trim() : "";
     const interruptionLevel =
-      rawLevel === "passive" || rawLevel === "active" || rawLevel === "time-sensitive" ? rawLevel : "time-sensitive";
+      rawLevel === "passive" || rawLevel === "active" || rawLevel === "time-sensitive"
+        ? rawLevel
+        : priority === "low"
+          ? "passive"
+          : priority === "medium"
+            ? "active"
+            : "time-sensitive";
     const rawCategory = typeof body.category === "string" ? body.category.trim() : "";
     const category = /^[A-Za-z0-9_.-]{1,64}$/.test(rawCategory) ? rawCategory : undefined;
     const threadId = typeof body.thread_id === "string" ? body.thread_id.trim().slice(0, 128) || undefined : undefined;
@@ -689,9 +705,9 @@ export async function handleRequest(
         "mutable-content": 1,
         "content-available": 1,
         "interruption-level": interruptionLevel,
-        sound,
         alert: { title: alertTitle, body: alertBody },
       };
+      if (sound) apsPayload.sound = sound;
       if (category) apsPayload.category = category;
       if (threadId) apsPayload["thread-id"] = threadId;
 
@@ -701,6 +717,7 @@ export async function handleRequest(
       };
       if (deepLink) apnsBody.kira_deep_link = deepLink;
       if (eventId) apnsBody.kira_event_id = eventId;
+      if (priority) apnsBody.kira_priority = priority;
 
       const apnsBodyJson = JSON.stringify(apnsBody);
       if (utf8ByteLength(apnsBodyJson) > MAX_APNS_PAYLOAD_BYTES) {
@@ -715,7 +732,7 @@ export async function handleRequest(
           authorization: `bearer ${jwt}`,
           "apns-topic": unsealed.app_id,
           "apns-push-type": "alert",
-          "apns-priority": "10",
+          "apns-priority": interruptionLevel === "passive" ? "5" : "10",
           "apns-expiration": ttlSeconds === 0 ? "0" : String(nowSec + ttlSeconds),
           "content-type": "application/json",
         };
@@ -814,12 +831,13 @@ export async function handleRequest(
     const fcmMessage: Record<string, unknown> = {
       token: unsealed.token,
       android: {
-        priority: "HIGH",
+        priority: priority === "low" ? "NORMAL" : "HIGH",
         ttl: `${ttlSeconds}s`,
         ...(collapseId ? { collapse_key: collapseId } : {}),
       },
       data: {
         kira_e2ee: envelopeB64,
+        ...(priority ? { kira_priority: priority } : {}),
       },
     };
     const fcmUrl = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.project_id)}/messages:send`;

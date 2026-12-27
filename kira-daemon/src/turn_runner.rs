@@ -1195,6 +1195,7 @@ impl TurnRunner {
                         effect_id: None,
                         deep_link,
                         force_immediate: true,
+                        priority: None,
                     })
                     .await;
             }
@@ -1675,6 +1676,8 @@ impl TurnRunner {
         if !api_key.is_empty() {
             http_req = http_req.bearer_auth(api_key);
         }
+        let opencode_session = opencode_session_id_for_chat(&req.chat_id, &req.turn_id);
+        http_req = apply_openai_compat_headers(http_req, &url, &opencode_session);
         let mut resp = http_req.send().await.map_err(|e| format!("openai-compat network: {e}"))?;
         let status = resp.status();
         if !status.is_success() {
@@ -3202,5 +3205,82 @@ pub fn sanitize_for_gemini_schema(value: &Value, is_root: bool) -> Option<Value>
                 .collect(),
         )),
         other => Some(other.clone()),
+    }
+}
+
+/// Deterministic `x-opencode-session` value for OpenCode Go routing and prefix prompt caching:
+/// uses the conversation's `chat_id` when present, otherwise a stable fallback tied to the
+/// turn/routine ID or a fresh random token so chat-less background calls never fail with HTTP 400.
+pub fn opencode_session_id_for_chat(chat_id: &str, fallback_id: &str) -> String {
+    let trimmed_chat = chat_id.trim();
+    if !trimmed_chat.is_empty() {
+        return format!("kira-chat-{trimmed_chat}");
+    }
+    let trimmed_fallback = fallback_id.trim();
+    if !trimmed_fallback.is_empty() {
+        return format!("kira-daemon-{trimmed_fallback}");
+    }
+    format!("kira-daemon-{}", crate::crypto::random_hex(12))
+}
+
+/// Attaches provider-required compatibility headers (OpenCode Go `x-opencode-session` + `User-Agent`,
+/// OpenRouter `X-Title`) onto outgoing OpenAI-compatible HTTP requests.
+pub fn apply_openai_compat_headers(
+    mut req: reqwest::RequestBuilder,
+    url: &str,
+    session_id: &str,
+) -> reqwest::RequestBuilder {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("opencode.ai") {
+        let effective_session = if session_id.trim().is_empty() {
+            format!("kira-daemon-{}", crate::crypto::random_hex(12))
+        } else {
+            session_id.trim().to_string()
+        };
+        req = req
+            .header(reqwest::header::USER_AGENT, "Kira/1.0")
+            .header("x-opencode-session", effective_session);
+    } else if lower.contains("openrouter.ai") {
+        req = req.header("X-Title", "Kira Assistant");
+    }
+    req
+}
+
+#[cfg(test)]
+mod opencode_header_tests {
+    use super::*;
+
+    #[test]
+    fn opencode_headers_attach_deterministic_session_and_user_agent() {
+        let client = reqwest::Client::new();
+        let sid = opencode_session_id_for_chat("chat_42", "turn_99");
+        assert_eq!(sid, "kira-chat-chat_42");
+        assert_eq!(opencode_session_id_for_chat("", "turn_99"), "kira-daemon-turn_99");
+        assert!(opencode_session_id_for_chat("  ", "").starts_with("kira-daemon-"));
+
+        let req = apply_openai_compat_headers(
+            client.post("https://opencode.ai/zen/go/v1/chat/completions"),
+            "https://opencode.ai/zen/go/v1/chat/completions",
+            &sid,
+        )
+        .build()
+        .expect("build opencode request");
+        assert_eq!(
+            req.headers().get("x-opencode-session").and_then(|v| v.to_str().ok()),
+            Some("kira-chat-chat_42")
+        );
+        assert_eq!(
+            req.headers().get(reqwest::header::USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some("Kira/1.0")
+        );
+
+        let non_opencode = apply_openai_compat_headers(
+            client.post("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions",
+            &sid,
+        )
+        .build()
+        .expect("build openai request");
+        assert!(non_opencode.headers().get("x-opencode-session").is_none());
     }
 }

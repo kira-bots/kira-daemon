@@ -536,6 +536,8 @@ pub struct DaemonPushEvent {
     pub effect_id: Option<String>,
     pub deep_link: String,
     pub force_immediate: bool,
+    /// Optional notification priority: `"high"` | `"medium"` | `"low"` (`None` defaults to `"high"`).
+    pub priority: Option<String>,
 }
 
 /// 24/7 persistent routine scheduler & multi-step runner.
@@ -1184,6 +1186,8 @@ impl RoutineScheduler {
                             Some(now_ms)
                         },
                         last_error: None,
+                        summary: None,
+                        raw_output: None,
                     })
                     .await
                     .map_err(|e| SchedulerError::Db(e.to_string()))?;
@@ -1233,12 +1237,21 @@ impl RoutineScheduler {
                 let failed_at = now_unix_millis();
                 let _ = self
                     .db
-                    .update_occurrence_status(
+                    .update_occurrence_outcome(
                         occurrence_id.to_string(),
                         "failed".to_string(),
                         None,
                         Some(failed_at),
                         Some(err.to_string()),
+                        Some(err.to_string()),
+                        None,
+                    )
+                    .await;
+                let _ = self
+                    .db
+                    .prune_occurrences_for_routine(
+                        routine.routine_id.clone(),
+                        routine.max_stored_runs,
                     )
                     .await;
                 let _ = self
@@ -1265,6 +1278,9 @@ impl RoutineScheduler {
                             "occurrence_id": occurrence_id,
                             "finished_at": failed_at,
                             "notify": true,
+                            "priority": routine.priority,
+                            "max_stored_runs": routine.max_stored_runs,
+                            "run_count": routine.run_count + 1,
                             "error": err.to_string(),
                         })
                         .to_string(),
@@ -1289,6 +1305,7 @@ impl RoutineScheduler {
                         effect_id: None,
                         deep_link,
                         force_immediate: false,
+                        priority: Some(routine.priority.clone()),
                     })
                     .await;
                 return Err(err);
@@ -1432,6 +1449,7 @@ impl RoutineScheduler {
                         effect_id: Some(effect_id.clone()),
                         deep_link: "kira://inbox".to_string(),
                         force_immediate: false,
+                        priority: Some("high".to_string()),
                     })
                     .await;
 
@@ -1513,7 +1531,7 @@ impl RoutineScheduler {
                 }
                 "llm" => {
                     let prompt = substitute_prev(&step.prompt, &prev_output);
-                    self.run_llm_step(step, &prompt)
+                    self.run_llm_step(step, &prompt, &routine.routine_id)
                         .await
                         .map(|out| (out, tainted))
                 }
@@ -1540,15 +1558,24 @@ impl RoutineScheduler {
                 Err(err) => {
                     let failed_at = now_unix_millis();
                     self.db
-                        .update_occurrence_status(
+                        .update_occurrence_outcome(
                             occurrence_id.to_string(),
                             "failed".to_string(),
                             None,
                             Some(failed_at),
                             Some(err.to_string()),
+                            Some(err.to_string()),
+                            None,
                         )
                         .await
                         .map_err(|e| SchedulerError::Db(e.to_string()))?;
+                    let _ = self
+                        .db
+                        .prune_occurrences_for_routine(
+                            routine.routine_id.clone(),
+                            routine.max_stored_runs,
+                        )
+                        .await;
                     let _ = self
                         .db
                         .record_routine_run(
@@ -1573,6 +1600,9 @@ impl RoutineScheduler {
                                 "occurrence_id": occurrence_id,
                                 "finished_at": failed_at,
                                 "notify": true,
+                                "priority": routine.priority,
+                                "max_stored_runs": routine.max_stored_runs,
+                                "run_count": routine.run_count + 1,
                                 "error": err.to_string(),
                             })
                             .to_string(),
@@ -1597,6 +1627,7 @@ impl RoutineScheduler {
                             effect_id: None,
                             deep_link,
                             force_immediate: false,
+                            priority: Some(routine.priority.clone()),
                         })
                         .await;
                     return Err(err);
@@ -1625,8 +1656,14 @@ impl RoutineScheduler {
         } else {
             "completed"
         };
+        let raw_preview: String = prev_output.chars().take(1_500).collect();
+        let clean_preview = if human_summary.trim().is_empty() {
+            raw_preview.clone()
+        } else {
+            human_summary.clone()
+        };
         self.db
-            .update_occurrence_status(
+            .update_occurrence_outcome(
                 occurrence_id.to_string(),
                 occ_status.to_string(),
                 None,
@@ -1636,9 +1673,19 @@ impl RoutineScheduler {
                 } else {
                     None
                 },
+                Some(clean_preview.clone()),
+                if raw_preview.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw_preview.clone())
+                },
             )
             .await
             .map_err(|e| SchedulerError::Db(e.to_string()))?;
+        let _ = self
+            .db
+            .prune_occurrences_for_routine(routine.routine_id.clone(), routine.max_stored_runs)
+            .await;
         let _ = self
             .db
             .record_routine_run_detailed(
@@ -1671,12 +1718,6 @@ impl RoutineScheduler {
             });
         }
 
-        let raw_preview: String = prev_output.chars().take(1_500).collect();
-        let clean_preview = if human_summary.trim().is_empty() {
-            raw_preview.clone()
-        } else {
-            human_summary.clone()
-        };
         let event_kind = if is_outcome_error {
             "routine.failed"
         } else {
@@ -1696,6 +1737,9 @@ impl RoutineScheduler {
                     "occurrence_id": occurrence_id,
                     "finished_at": finished_at,
                     "notify": true,
+                    "priority": routine.priority,
+                    "max_stored_runs": routine.max_stored_runs,
+                    "run_count": routine.run_count + 1,
                     "outcome_kind": if is_outcome_error { "error" } else if is_noop { "noop" } else { "action" },
                     "output_preview": clean_preview,
                     "raw_output": raw_preview,
@@ -1737,6 +1781,7 @@ impl RoutineScheduler {
                 effect_id: None,
                 deep_link,
                 force_immediate: false,
+                priority: Some(routine.priority.clone()),
             })
             .await;
 
@@ -1975,7 +2020,12 @@ impl RoutineScheduler {
         Ok((client, parsed.as_str().trim_end_matches('/').to_string()))
     }
 
-    async fn run_llm_step(&self, step: &RoutineStep, prompt: &str) -> Result<String, SchedulerError> {
+    async fn run_llm_step(
+        &self,
+        step: &RoutineStep,
+        prompt: &str,
+        routine_id: &str,
+    ) -> Result<String, SchedulerError> {
         let provider = step.provider.as_deref().unwrap_or("ollama");
         let model = step.model.as_deref().unwrap_or("llama3.2");
 
@@ -2123,13 +2173,17 @@ impl RoutineScheduler {
             .as_deref()
             .unwrap_or("https://api.openai.com/v1");
         let (client, base) = self.llm_client_for_base(raw_base, cfg!(test)).await?;
-        let resp = client
-            .post(format!("{base}/chat/completions"))
-            .bearer_auth(api_key)
-            .json(&json!({
+        let url = format!("{base}/chat/completions");
+        let opencode_session = format!("kira-schedule-{routine_id}");
+        let req_builder = crate::turn_runner::apply_openai_compat_headers(
+            client.post(&url).bearer_auth(api_key).json(&json!({
                 "model": model,
                 "messages": [{ "role": "user", "content": prompt }]
-            }))
+            })),
+            &url,
+            &opencode_session,
+        );
+        let resp = req_builder
             .send()
             .await
             .map_err(|e| SchedulerError::Execution(format!("openai request failed: {e}")))?;
@@ -2318,6 +2372,12 @@ async fn send_single_push(
         obj.insert("daemonNodeId".to_string(), json!(node_id));
         obj.insert("seq".to_string(), json!(ev.seq));
         obj.insert("createdAt".to_string(), json!(now_ms));
+        let eff_priority = ev
+            .priority
+            .as_deref()
+            .map(crate::db::normalize_routine_priority)
+            .unwrap_or("high");
+        obj.insert("priority".to_string(), json!(eff_priority));
         if let Some(ref tid) = ev.thread_id {
             obj.insert("threadId".to_string(), json!(tid));
         }
@@ -2380,13 +2440,24 @@ async fn send_single_push(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("kira_chime.caf");
+    let eff_priority = ev
+        .priority
+        .as_deref()
+        .map(crate::db::normalize_routine_priority)
+        .unwrap_or("high");
+    let (wire_sound, wire_interruption): (Value, &str) = match eff_priority {
+        "low" => (Value::Null, "passive"),
+        "medium" => (json!("default"), "active"),
+        _ => (json!(sound_name), "time-sensitive"),
+    };
     let mut req_obj = serde_json::Map::new();
     req_obj.insert("push_handle".to_string(), json!(sub_snapshot.push_handle));
     req_obj.insert("envelope_b64".to_string(), json!(envelope_b64));
     req_obj.insert("collapse_id".to_string(), json!(collapse_id));
     req_obj.insert("ttl_seconds".to_string(), json!(3600));
-    req_obj.insert("sound".to_string(), json!(sound_name));
-    req_obj.insert("interruption_level".to_string(), json!("time-sensitive"));
+    req_obj.insert("priority".to_string(), json!(eff_priority));
+    req_obj.insert("sound".to_string(), wire_sound);
+    req_obj.insert("interruption_level".to_string(), json!(wire_interruption));
     req_obj.insert("category".to_string(), json!(ev.category));
     req_obj.insert("event_id".to_string(), json!(event_id));
     if let Some(ref tid) = ev.thread_id {
@@ -2551,6 +2622,8 @@ mod tests {
             last_action_at: None,
             last_action_summary: None,
             last_output_summary: None,
+            priority: "medium".into(),
+            max_stored_runs: 50,
         };
         db.upsert_routine(routine.clone()).await.unwrap();
         let occ_id = deterministic_occurrence_id("rt_1", now);
@@ -2562,6 +2635,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             last_error: None,
+            summary: None,
+            raw_output: None,
         })
         .await
         .unwrap();
@@ -2728,6 +2803,8 @@ mod tests {
             last_action_at: None,
             last_action_summary: None,
             last_output_summary: None,
+            priority: "medium".into(),
+            max_stored_runs: 50,
         })
         .await
         .unwrap();
@@ -2759,6 +2836,8 @@ mod tests {
             last_action_at: None,
             last_action_summary: None,
             last_output_summary: None,
+            priority: "medium".into(),
+            max_stored_runs: 50,
         })
         .await
         .unwrap();
@@ -2939,6 +3018,7 @@ mod tests {
                 effect_id: None,
                 deep_link: "kira://chat/chat_btc_123?space=space_personal".to_string(),
                 force_immediate: false,
+                priority: None,
             })
             .await;
         assert_eq!(summary.delivered, 1);
@@ -2996,6 +3076,7 @@ mod tests {
                 effect_id: None,
                 deep_link: "kira://chat/chat_btc_123?space=space_personal".to_string(),
                 force_immediate: true,
+                priority: None,
             })
             .await;
         assert_eq!(visible_summary.delivered, 1);
@@ -3023,6 +3104,7 @@ mod tests {
                 effect_id: None,
                 deep_link: "kira://home".to_string(),
                 force_immediate: false,
+                priority: None,
             })
             .await;
         assert_eq!(suppressed.delivered, 0);
@@ -3107,6 +3189,8 @@ mod tests {
             last_action_at: None,
             last_action_summary: None,
             last_output_summary: None,
+            priority: "high".into(),
+            max_stored_runs: 50,
         };
         db.upsert_routine(noop_routine.clone()).await.unwrap();
         let occ1 = deterministic_occurrence_id("rt_x_monitor", now);
@@ -3118,6 +3202,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             last_error: None,
+            summary: None,
+            raw_output: None,
         })
         .await
         .unwrap();
@@ -3147,6 +3233,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             last_error: None,
+            summary: None,
+            raw_output: None,
         })
         .await
         .unwrap();
@@ -3232,6 +3320,7 @@ mod tests {
             effect_id: None,
             deep_link: "kira://home".to_string(),
             force_immediate: true,
+            priority: None,
         };
         let first = sched.dispatch_event_push(ev.clone()).await;
         let second = sched.dispatch_event_push(ev).await;
@@ -3327,6 +3416,7 @@ mod tests {
                         effect_id: None,
                         deep_link: "kira://home".into(),
                         force_immediate: true,
+                        priority: None,
                     })
                     .await;
             }));
@@ -3402,6 +3492,8 @@ mod tests {
             last_action_at: None,
             last_action_summary: None,
             last_output_summary: None,
+            priority: "medium".into(),
+            max_stored_runs: 50,
         };
         db.upsert_routine(routine.clone()).await.unwrap();
         let occ_id = deterministic_occurrence_id("rt_tainted_script", now);
@@ -3413,6 +3505,8 @@ mod tests {
             started_at: None,
             finished_at: None,
             last_error: None,
+            summary: None,
+            raw_output: None,
         })
         .await
         .unwrap();
@@ -3515,6 +3609,7 @@ mod tests {
                     effect_id: None,
                     deep_link: "kira://home".into(),
                     force_immediate: true,
+                    priority: None,
                 })
                 .await;
             assert_eq!(res.delivered, 1);
@@ -3553,6 +3648,7 @@ mod tests {
                     effect_id: None,
                     deep_link: "kira://home".into(),
                     force_immediate: true,
+                    priority: None,
                 })
                 .await;
             assert_eq!(res.delivered, 1);
@@ -3564,6 +3660,150 @@ mod tests {
             vec![1, 2, 3, 4],
             "re-registering same (kid, epoch) after unregister MUST resume above previous high-water counter"
         );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn schedule_retention_pruning_pagination_and_priority_push_mapping() {
+        use axum::{extract::Json, routing::post, Router};
+        use base64::Engine as _;
+
+        let received = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rec_clone = Arc::clone(&received);
+        let app = Router::new().route(
+            "/v1/push",
+            post(move |Json(body): Json<Value>| {
+                let bag = Arc::clone(&rec_clone);
+                async move {
+                    bag.lock().await.push(body);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = DaemonDb::open_in_memory().unwrap();
+        let vault = Arc::new(DaemonVault::new_unlocked("node_prio".into(), [0x71u8; 32]));
+        let mcp = Arc::new(McpSupervisor::new(db.clone(), vault.clone()));
+        let sched = RoutineScheduler::new(db.clone(), vault, mcp, "http://127.0.0.1:11434".into())
+            .with_node_id("node-prio".to_string());
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode([0x77u8; 32]);
+        sched
+            .register_push_subscription(
+                "dev-prio".into(),
+                format!("http://{addr}"),
+                "handle-prio-123".into(),
+                "k1".into(),
+                key_b64,
+                1,
+                false,
+                Some("kira_chime.caf".into()),
+            )
+            .await
+            .unwrap();
+
+        let base_ms = 1_750_000_000_000i64;
+        let routine = RoutineRow {
+            routine_id: "rt_cap3".into(),
+            space_id: "sp_1".into(),
+            origin_chat_id: Some("chat_cap".into()),
+            name: "Retention Test".into(),
+            cron_expr: "*/5 * * * *".into(),
+            timezone: "UTC".into(),
+            missed_policy: "coalesce_latest".into(),
+            steps_json: json!([{ "kind": "template", "prompt": "Check complete" }]).to_string(),
+            enabled: true,
+            updated_at: base_ms,
+            last_run_at: None,
+            last_status: None,
+            last_error: None,
+            notify_policy: "every_run".into(),
+            run_count: 0,
+            noop_count: 0,
+            action_count: 0,
+            last_noop_at: None,
+            last_noop_summary: None,
+            last_action_at: None,
+            last_action_summary: None,
+            last_output_summary: None,
+            priority: "low".into(),
+            max_stored_runs: 3,
+        };
+        db.upsert_routine(routine.clone()).await.unwrap();
+
+        // Execute 5 runs -> DB retention cap = 3 keeps only the newest 3 occurrences!
+        for i in 0i64..5 {
+            let ts = base_ms + i * 60_000;
+            let occ_id = format!("occ_{i}");
+            db.ensure_occurrence(ScheduledOccurrenceRow {
+                occurrence_id: occ_id.clone(),
+                routine_id: "rt_cap3".into(),
+                scheduled_for_ms: ts,
+                status: "pending".into(),
+                started_at: None,
+                finished_at: None,
+                last_error: None,
+                summary: None,
+                raw_output: None,
+            })
+            .await
+            .unwrap();
+            sched.execute_occurrence(&routine, &occ_id).await.unwrap();
+        }
+
+        let (page1, total) = db
+            .list_occurrences_for_routine_paged("rt_cap3".into(), 2, 0)
+            .await
+            .unwrap();
+        assert_eq!(total, 3, "retention cap=3 must prune oldest 2 runs");
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].occurrence_id, "occ_4");
+        assert_eq!(page1[1].occurrence_id, "occ_3");
+        assert_eq!(page1[0].summary.as_deref(), Some("Check complete"));
+
+        let (page2, _) = db
+            .list_occurrences_for_routine_paged("rt_cap3".into(), 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].occurrence_id, "occ_2");
+
+        // Verify priority push wire fields for high / medium / low.
+        for (idx, (prio, expected_sound, expected_level)) in [
+            ("high", json!("kira_chime.caf"), json!("time-sensitive")),
+            ("medium", json!("default"), json!("active")),
+            ("low", Value::Null, json!("passive")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sched
+                .dispatch_event_push(DaemonPushEvent {
+                    seq: 500 + idx as u64,
+                    kind: "routine".into(),
+                    title: format!("Prio {prio}"),
+                    body: "Done".into(),
+                    category: "KIRA_GENERAL".into(),
+                    thread_id: Some("rt_cap3".into()),
+                    space_id: Some("sp_1".into()),
+                    chat_id: Some("chat_cap".into()),
+                    effect_id: None,
+                    deep_link: "kira://chat/chat_cap".into(),
+                    force_immediate: true,
+                    priority: Some(prio.into()),
+                })
+                .await;
+            let bag = received.lock().await;
+            let last = bag.last().expect("push recorded");
+            assert_eq!(last["priority"], json!(prio));
+            assert_eq!(last["sound"], expected_sound);
+            assert_eq!(last["interruption_level"], expected_level);
+        }
+
         server_task.abort();
     }
 }

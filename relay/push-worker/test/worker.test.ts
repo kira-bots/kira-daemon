@@ -910,3 +910,83 @@ test("streaming body > 16 KiB returns 413 early, upstream bodies are cancelled, 
   assert.equal(smallLimiter.allow("tok_new", 170, 1), true);
   assert.equal(smallLimiter.allow("tok_active", 170, 1), false);
 });
+
+test("POST /v1/push maps high, medium, and low (silent) notification priorities cleanly", async () => {
+  clearTokenCachesForTests();
+  const { apnsPem, fcmServiceAccountJson, handleKeyB64 } = await makeTestKeys();
+  const env: RelayEnv = {
+    RELAY_HANDLE_KEY_B64: handleKeyB64,
+    APNS_KEY_P8: apnsPem,
+    APNS_KEY_ID: "KEY1234567",
+    APNS_TEAM_ID: "TEAM123456",
+    FCM_SERVICE_ACCOUNT_JSON: fcmServiceAccountJson,
+    RATE_LIMIT_MAX_PER_MIN: "20",
+  };
+  const now = 1_760_000_000;
+  const apnsHandle = await sealPushHandle(
+    { v: 1, platform: "apns", token: "apns_prio_token_1234567890", sandbox: true, app_id: "dev.kira.app.debug", exp: now + 3600 },
+    handleKeyB64,
+  );
+  const fcmHandle = await sealPushHandle(
+    { v: 1, platform: "fcm", token: "fcm_prio_token_1234567890", sandbox: false, app_id: "dev.kira.app", exp: now + 3600 },
+    handleKeyB64,
+  );
+  const outbound: Array<{ url: string; init: RequestInit }> = [];
+  const fakeFetch: typeof fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.toString();
+    outbound.push({ url, init });
+    if (url === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "tok-prio", expires_in: 3600 }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+  };
+  const limiter = new InMemoryRateLimiter();
+
+  // Medium -> default sound + active interruption level + apns-priority 10
+  const medResp = await handleRequest(
+    new Request("https://push.kira.test/v1/push", {
+      method: "POST",
+      body: JSON.stringify({ push_handle: apnsHandle, envelope_b64: "QUJD", priority: "medium" }),
+    }),
+    env,
+    { fetchFn: fakeFetch, nowSeconds: () => now, rateLimiter: limiter },
+  );
+  assert.equal(medResp.status, 200);
+  const medPayload = JSON.parse(String(outbound[0].init.body));
+  const medHeaders = outbound[0].init.headers as Record<string, string>;
+  assert.equal(medPayload.aps.sound, "default");
+  assert.equal(medPayload.aps["interruption-level"], "active");
+  assert.equal(medPayload.kira_priority, "medium");
+  assert.equal(medHeaders["apns-priority"], "10");
+
+  // Low -> silent (no sound field) + passive interruption level + apns-priority 5
+  const lowResp = await handleRequest(
+    new Request("https://push.kira.test/v1/push", {
+      method: "POST",
+      body: JSON.stringify({ push_handle: apnsHandle, envelope_b64: "QUJD", priority: "low", sound: null }),
+    }),
+    env,
+    { fetchFn: fakeFetch, nowSeconds: () => now, rateLimiter: limiter },
+  );
+  assert.equal(lowResp.status, 200);
+  const lowPayload = JSON.parse(String(outbound[1].init.body));
+  const lowHeaders = outbound[1].init.headers as Record<string, string>;
+  assert.equal(lowPayload.aps.sound, undefined);
+  assert.equal(lowPayload.aps["interruption-level"], "passive");
+  assert.equal(lowPayload.kira_priority, "low");
+  assert.equal(lowHeaders["apns-priority"], "5");
+
+  // FCM low -> android.priority NORMAL + data.kira_priority = "low"
+  const fcmLowResp = await handleRequest(
+    new Request("https://push.kira.test/v1/push", {
+      method: "POST",
+      body: JSON.stringify({ push_handle: fcmHandle, envelope_b64: "QUJD", priority: "low" }),
+    }),
+    env,
+    { fetchFn: fakeFetch, nowSeconds: () => now, rateLimiter: limiter },
+  );
+  assert.equal(fcmLowResp.status, 200);
+  const fcmLowBody = JSON.parse(String(outbound[3].init.body));
+  assert.equal(fcmLowBody.message.android.priority, "NORMAL");
+  assert.equal(fcmLowBody.message.data.kira_priority, "low");
+});
