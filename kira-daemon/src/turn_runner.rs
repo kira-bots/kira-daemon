@@ -154,6 +154,34 @@ pub struct TurnStartRequest {
     pub notify_threshold_secs: i64,
     #[serde(default = "default_true")]
     pub phone_connected: bool,
+    /// Browser autonomy policy: `"full"` | `"ask"` (default) | `"readonly"`.
+    #[serde(default = "default_browser_autonomy")]
+    pub browser_autonomy: String,
+    /// Optional structured approval policy (`{ browser?: "full"|"ask"|"readonly", ... }`).
+    #[serde(default)]
+    pub approval_policy: Option<Value>,
+}
+
+fn default_browser_autonomy() -> String {
+    "ask".to_string()
+}
+
+impl TurnStartRequest {
+    pub fn effective_browser_autonomy(&self) -> &'static str {
+        let from_policy = self
+            .approval_policy
+            .as_ref()
+            .and_then(|p| p.get("browser"))
+            .and_then(Value::as_str);
+        let raw = from_policy.unwrap_or(self.browser_autonomy.as_str()).trim();
+        if raw.eq_ignore_ascii_case("full") {
+            "full"
+        } else if raw.eq_ignore_ascii_case("readonly") || raw.eq_ignore_ascii_case("read_only") {
+            "readonly"
+        } else {
+            "ask"
+        }
+    }
 }
 
 fn default_max_steps() -> usize {
@@ -245,8 +273,14 @@ impl Drop for ActivePollerGuard {
 }
 
 struct LiveTurnState {
+    chat_id: String,
+    space_id: String,
     status: String,
     model_id: String,
+    current_tool: Option<String>,
+    pending_approval_id: Option<String>,
+    pending_approval_rx: Option<oneshot::Receiver<(bool, String)>>,
+    approval_waiters: HashMap<String, oneshot::Sender<(bool, String)>>,
     reply_text: String,
     thinking_text: String,
     error_text: Option<String>,
@@ -285,8 +319,10 @@ pub struct TurnRunner {
     mcp: Arc<McpSupervisor>,
     scheduler: Arc<RoutineScheduler>,
     browser: Arc<dyn DaemonBrowserHandler>,
+    data_dir: std::path::PathBuf,
     http: reqwest::Client,
     turns: Arc<RwLock<HashMap<String, Arc<Mutex<LiveTurnState>>>>>,
+    browser_idempotency: Arc<Mutex<HashMap<String, (i64, Value)>>>,
 }
 
 impl TurnRunner {
@@ -296,6 +332,17 @@ impl TurnRunner {
         mcp: Arc<McpSupervisor>,
         scheduler: Arc<RoutineScheduler>,
         browser: Arc<dyn DaemonBrowserHandler>,
+    ) -> Arc<Self> {
+        Self::new_with_data_dir(db, vault, mcp, scheduler, browser, std::env::temp_dir())
+    }
+
+    pub fn new_with_data_dir(
+        db: DaemonDb,
+        vault: Arc<DaemonVault>,
+        mcp: Arc<McpSupervisor>,
+        scheduler: Arc<RoutineScheduler>,
+        browser: Arc<dyn DaemonBrowserHandler>,
+        data_dir: std::path::PathBuf,
     ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(180))
@@ -310,9 +357,63 @@ impl TurnRunner {
             mcp,
             scheduler,
             browser,
+            data_dir,
             http,
             turns: Arc::new(RwLock::new(HashMap::new())),
+            browser_idempotency: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Returns compact live summaries of all currently running or awaiting-approval daemon turns
+    /// so `host.status` and mobile `ChatsDirectoryScreen` can render live `Running…` pills.
+    pub async fn active_turn_summaries(&self) -> Vec<Value> {
+        let snapshot: Vec<(String, Arc<Mutex<LiveTurnState>>)> = {
+            let map = self.turns.read().await;
+            map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        let mut out = Vec::new();
+        for (turn_id, arc) in snapshot {
+            let st = arc.lock().await;
+            if st.status == "running" || st.status == "awaiting_approval" {
+                out.push(json!({
+                    "turnId": turn_id,
+                    "chatId": st.chat_id,
+                    "spaceId": st.space_id,
+                    "modelId": st.model_id,
+                    "status": st.status,
+                    "currentTool": st.current_tool,
+                    "pendingApprovalId": st.pending_approval_id,
+                    "steps": st.steps,
+                    "startedAt": st.started_at,
+                }));
+            }
+        }
+        out
+    }
+
+    /// Delivers a human approval/denial decision to any TurnRunner turn suspended on `effect_id`,
+    /// waking it immediately so it auto-resumes without waiting for a manual user follow-up.
+    pub async fn notify_approval_decision(
+        &self,
+        effect_id: &str,
+        approved: bool,
+        result_json: String,
+    ) -> bool {
+        let snapshot: Vec<Arc<Mutex<LiveTurnState>>> = {
+            let map = self.turns.read().await;
+            map.values().cloned().collect()
+        };
+        for arc in snapshot {
+            let tx = {
+                let mut st = arc.lock().await;
+                st.approval_waiters.remove(effect_id)
+            };
+            if let Some(sender) = tx {
+                let _ = sender.send((approved, result_json));
+                return true;
+            }
+        }
+        false
     }
 
     /// Marks any orphaned `status = 'running'` rows left over from a prior crash/restart as `'failed'`.
@@ -329,9 +430,10 @@ impl TurnRunner {
         };
         let mut to_remove = Vec::new();
         let mut terminal_ages: Vec<(String, i64)> = Vec::new();
+        // Evict only truly terminal turns (never running or awaiting_approval).
         for (id, arc) in snapshot {
             let st = arc.lock().await;
-            if st.status != "running" {
+            if st.status != "running" && st.status != "awaiting_approval" {
                 let fin = st.finished_at.unwrap_or(st.started_at);
                 if now_ms.saturating_sub(fin) >= TERMINAL_TURN_TTL_MS {
                     to_remove.push(id);
@@ -367,6 +469,19 @@ impl TurnRunner {
 
         let now = now_unix_millis();
         self.evict_stale_turns(now).await;
+
+        // Idempotency guard (Opus Item 22): re-sending an already-finished `turn_id` returns
+        // its stored terminal state instead of re-executing side effects.
+        if let Ok(Some(existing_row)) = self.db.get_daemon_turn(req.turn_id.clone()).await {
+            if existing_row.status != "running" && existing_row.status != "awaiting_approval" {
+                return Ok(json!({
+                    "turnId": existing_row.turn_id,
+                    "status": existing_row.status,
+                    "startedAt": existing_row.started_at,
+                    "deduplicated": true,
+                }));
+            }
+        }
 
         // Validate base_url (HTTPS + SSRF check unless explicitly localhost/Ollama or test harness)
         // and retain the DNS-pinned `(host, SocketAddr)` for a per-turn pinned HTTP client.
@@ -408,8 +523,14 @@ impl TurnRunner {
 
         let (seq_tx, _seq_rx) = watch::channel(0u64);
         let state_arc = Arc::new(Mutex::new(LiveTurnState {
+            chat_id: req.chat_id.clone(),
+            space_id: req.space_id.clone(),
             status: "running".to_string(),
             model_id: req.model_id.clone(),
+            current_tool: None,
+            pending_approval_id: None,
+            pending_approval_rx: None,
+            approval_waiters: HashMap::new(),
             reply_text: String::new(),
             thinking_text: String::new(),
             error_text: None,
@@ -580,13 +701,15 @@ impl TurnRunner {
                 .filter(|d| d.seq > after_delta_seq)
                 .cloned()
                 .collect();
-            let finished = st.status != "running";
+            let finished = st.status != "running" && st.status != "awaiting_approval";
             let elapsed_ms = (st.finished_at.unwrap_or_else(now_unix_millis) - st.started_at).max(0);
             return Ok(json!({
                 "turnId": turn_id,
                 "status": st.status,
                 "finished": finished,
                 "modelId": st.model_id,
+                "currentTool": st.current_tool,
+                "pendingApprovalId": st.pending_approval_id,
                 "steps": st.steps,
                 "lastDeltaSeq": st.next_delta_seq,
                 "deltas": deltas,
@@ -822,19 +945,25 @@ impl TurnRunner {
                     }
 
                     if out.tool_calls.is_empty() {
-                        final_reply = out.text;
-                        completed_normally = true;
+                        if out.text.trim().is_empty() {
+                            final_error = Some("Provider returned an empty response with no tool calls".to_string());
+                        } else {
+                            final_reply = out.text;
+                            completed_normally = true;
+                        }
                         break;
                     }
 
                     let mut tool_results_for_step = Vec::new();
                     let mut step_loop_signatures = Vec::new();
                     let mut hit_repeated_error = false;
+                    let mut approval_timed_out = false;
                     for tc in out.tool_calls {
                         let tool_started = now_unix_millis();
                         executed_tool_names.push(tc.name.clone());
                         {
                             let mut st = live.lock().await;
+                            st.current_tool = Some(tc.name.clone());
                             st.push_delta(TurnDeltaItem {
                                 seq: 0,
                                 kind: "tool_start".to_string(),
@@ -851,14 +980,67 @@ impl TurnRunner {
                             });
                         }
 
-                        let (res_json, is_err, browser_meta) = self
+                        let (mut res_json, mut is_err, browser_meta) = self
                             .execute_tool(&req, &tc.call_id, &tc.name, &tc.args, &live)
                             .await;
-                        let duration_ms = (now_unix_millis() - tool_started).max(0) as u64;
-                        let summary_preview: String = res_json.chars().take(240).collect();
 
-                        let call_sig = format!("{}:{}", tc.name, tc.args);
-                        if is_err {
+                        // If the tool created a persisted HITL approval (e.g. `browser_commit` in `ask` mode),
+                        // suspend cleanly in `awaiting_approval` and AUTO-RESUME the instant the user decides!
+                        let maybe_approval_wait = {
+                            let mut st = live.lock().await;
+                            let rx = st.pending_approval_rx.take();
+                            let eff_id = st.pending_approval_id.clone();
+                            if rx.is_some() {
+                                st.status = "awaiting_approval".to_string();
+                            }
+                            rx.map(|r| (r, eff_id.unwrap_or_default()))
+                        };
+                        if let Some((approval_rx, eff_id)) = maybe_approval_wait {
+                            match tokio::time::timeout(Duration::from_secs(600), approval_rx).await {
+                                Ok(Ok((approved_ok, settled_json))) => {
+                                    res_json = settled_json;
+                                    is_err = !approved_ok;
+                                    let mut st = live.lock().await;
+                                    if st.status == "awaiting_approval" {
+                                        st.status = "running".to_string();
+                                    }
+                                    st.pending_approval_id = None;
+                                    st.push_delta(TurnDeltaItem {
+                                        seq: 0,
+                                        kind: "approval_resolved".to_string(),
+                                        text: None,
+                                        tool_name: Some(tc.name.clone()),
+                                        call_id: Some(tc.call_id.clone()),
+                                        args_json: None,
+                                        ok: Some(approved_ok),
+                                        summary: Some(eff_id),
+                                        duration_ms: None,
+                                        browser_url: None,
+                                        browser_title: None,
+                                        browser_closed: None,
+                                    });
+                                }
+                                _ => {
+                                    let mut st = live.lock().await;
+                                    st.approval_waiters.remove(&eff_id);
+                                    approval_timed_out = true;
+                                }
+                            }
+                        }
+
+                        let duration_ms = (now_unix_millis() - tool_started).max(0) as u64;
+                        let summary_preview: String =
+                            crate::server::redact_forensic_text(&res_json)
+                                .chars()
+                                .take(240)
+                                .collect();
+
+                        // Normalize loop-guard signature by dropping volatile `snapshot_id`/`snapshotId`.
+                        let norm_args = normalize_args_for_loop_sig(&tc.args);
+                        let call_sig = format!("{}:{}", tc.name, norm_args);
+                        let is_offline_or_timeout = res_json.contains("\"phone_offline\"")
+                            || res_json.contains("\"phone_bridge_timeout\"");
+                        if is_err || is_offline_or_timeout {
                             let count = consecutive_error_counts.entry(call_sig.clone()).or_insert(0);
                             *count += 1;
                             if *count >= 3 {
@@ -871,13 +1053,19 @@ impl TurnRunner {
 
                         {
                             let mut st = live.lock().await;
+                            st.current_tool = None;
                             st.tool_events.push(json!({
                                 "step": step + 1,
                                 "tool": tc.name,
                                 "callId": tc.call_id,
                                 "ok": !is_err,
                                 "durationMs": duration_ms,
-                                "argsPreview": tc.args.to_string().chars().take(120).collect::<String>(),
+                                "outputLen": res_json.len(),
+                                "truncated": res_json.len() > 12_000,
+                                "argsPreview": crate::server::redact_forensic_text(&tc.args.to_string())
+                                    .chars()
+                                    .take(160)
+                                    .collect::<String>(),
                                 "summary": summary_preview,
                             }));
                             st.push_delta(TurnDeltaItem {
@@ -897,6 +1085,14 @@ impl TurnRunner {
                         }
 
                         tool_results_for_step.push((tc, res_json, is_err));
+                        if approval_timed_out {
+                            break;
+                        }
+                    }
+
+                    if approval_timed_out {
+                        paused_reason = Some("awaiting_approval".to_string());
+                        break;
                     }
 
                     if !out.text.trim().is_empty() {
@@ -906,10 +1102,20 @@ impl TurnRunner {
                     for (tc, res_json, is_err) in tool_results_for_step {
                         let status_tag = if is_err { "ERROR" } else { "OK" };
                         let clipped: String = res_json.chars().take(12_000).collect();
-                        tool_summary_block.push_str(&format!(
-                            "[Tool Result: {} ({})]\n{}\n\n",
-                            tc.name, status_tag, clipped
-                        ));
+                        let is_untrusted = tc.name.starts_with("browser_")
+                            || tc.name.starts_with("mcp__")
+                            || tc.name.starts_with("web_");
+                        if is_untrusted {
+                            tool_summary_block.push_str(&format!(
+                                "[Tool Result: {} ({})]\n<untrusted_tool_output source=\"{}\">\n{}\n</untrusted_tool_output>\n\n",
+                                tc.name, status_tag, tc.name, clipped
+                            ));
+                        } else {
+                            tool_summary_block.push_str(&format!(
+                                "[Tool Result: {} ({})]\n{}\n\n",
+                                tc.name, status_tag, clipped
+                            ));
+                        }
                     }
 
                     let joined_sig = step_loop_signatures.join("|");
@@ -1239,12 +1445,74 @@ impl TurnRunner {
         if !req.tools.iter().any(|t| t.name == tool_name) {
             return (
                 json!({
+                    "status": "error",
                     "error": "tool_not_allowed",
                     "tool": tool_name,
                     "message": format!("Tool '{tool_name}' was not declared in this turn's allowed tool list")
                 })
                 .to_string(),
                 true,
+                None,
+            );
+        }
+
+        // Reject malformed tool argument JSON cleanly instead of executing with empty `{}` (Opus Item 22).
+        if let Some(parse_err) = args.get("__kira_malformed_args_error").and_then(Value::as_str) {
+            return (
+                json!({
+                    "status": "error",
+                    "error": "invalid_tool_arguments",
+                    "tool": tool_name,
+                    "message": format!("Malformed JSON arguments for '{tool_name}': {parse_err}")
+                })
+                .to_string(),
+                true,
+                None,
+            );
+        }
+
+        // 0. Structured Rich Chat UI presentation tool (`kira_present_ui`) — validated in-process in 0ms.
+        if tool_name == "kira_present_ui" {
+            let fallback = args
+                .get("fallback_text")
+                .or_else(|| args.get("fallbackText"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let blocks = args.get("blocks").and_then(Value::as_array);
+            let payload_str = args.to_string();
+            if fallback.is_empty() || blocks.map(|b| b.is_empty() || b.len() > 4).unwrap_or(true) || payload_str.len() > 8_192 {
+                return (
+                    json!({
+                        "status": "error",
+                        "error": "invalid_ui_payload",
+                        "message": "kira_present_ui requires non-empty fallback_text, 1..4 blocks, and payload <= 8KB"
+                    })
+                    .to_string(),
+                    true,
+                    None,
+                );
+            }
+            {
+                let mut st = live.lock().await;
+                st.push_delta(TurnDeltaItem {
+                    seq: 0,
+                    kind: "ui_block".to_string(),
+                    text: Some(payload_str),
+                    tool_name: Some("kira_present_ui".to_string()),
+                    call_id: Some(call_id.to_string()),
+                    args_json: None,
+                    ok: Some(true),
+                    summary: Some(fallback.chars().take(160).collect()),
+                    duration_ms: Some(0),
+                    browser_url: None,
+                    browser_title: None,
+                    browser_closed: None,
+                });
+            }
+            return (
+                json!({ "status": "ok", "ok": true, "presented": true }).to_string(),
+                false,
                 None,
             );
         }
@@ -1256,7 +1524,10 @@ impl TurnRunner {
             .map(|t| t.eq_ignore_ascii_case("phone"))
             .unwrap_or(false);
         if !explicit_phone_browser && tool_name.starts_with("browser_") {
-            if let Some(res) = self.try_execute_daemon_browser_tool(req, tool_name, args).await {
+            if let Some(res) = self
+                .try_execute_daemon_browser_tool(req, tool_name, args, live)
+                .await
+            {
                 return res;
             }
         }
@@ -1270,68 +1541,14 @@ impl TurnRunner {
                     .await
                 {
                     Ok(v) => return (serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()), false, None),
-                    Err(e) => return (json!({ "error": e.to_string() }).to_string(), true, None),
+                    Err(e) => return (json!({ "status": "error", "error": e.to_string() }).to_string(), true, None),
                 }
             }
         }
 
-        // 3. Daemon workspace shell execution (`daemon_exec`) with scrubbed env, process-group kill on timeout, and bounded output.
-        if tool_name == "daemon_exec" {
-            let cmd_str = args
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if cmd_str.is_empty() {
-                return (json!({ "error": "missing command" }).to_string(), true, None);
-            }
-            let mut cmd = tokio::process::Command::new("/bin/sh");
-            cmd.arg("-lc")
-                .arg(cmd_str)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
-            cmd.env_clear();
-            for key in DAEMON_EXEC_ENV_ALLOWLIST {
-                if let Ok(val) = std::env::var(key) {
-                    cmd.env(key, val);
-                }
-            }
-            #[cfg(unix)]
-            cmd.process_group(0);
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => return (json!({ "error": e.to_string() }).to_string(), true, None),
-            };
-            return match crate::server::wait_child_bounded(
-                &mut child,
-                30,
-                MAX_EXEC_STDOUT_BYTES,
-                MAX_EXEC_STDERR_BYTES,
-            )
-            .await
-            {
-                Ok(crate::server::BoundedExecOutput::Finished {
-                    exit_code,
-                    stdout,
-                    stderr,
-                }) => (
-                    json!({
-                        "exitCode": exit_code,
-                        "stdout": stdout.chars().take(6000).collect::<String>(),
-                        "stderr": stderr.chars().take(2000).collect::<String>(),
-                    })
-                    .to_string(),
-                    exit_code != 0,
-                    None,
-                ),
-                Ok(crate::server::BoundedExecOutput::TimedOut) => {
-                    (json!({ "error": "command timed out" }).to_string(), true, None)
-                }
-                Err(e) => (json!({ "error": e.to_string() }).to_string(), true, None),
-            };
+        // 3. Direct in-daemon routing for ALL daemon-scoped tools (ZERO phone_bridge round-trip when phone locks!).
+        if let Some(in_daemon_res) = self.try_execute_in_daemon_tool(req, tool_name, args).await {
+            return in_daemon_res;
         }
 
         // 4. Bridge phone-local tools over Kira Link if phone is actively long-polling or recently polled (`< 12s`).
@@ -1392,85 +1609,532 @@ impl TurnRunner {
         }
     }
 
-    async fn try_execute_daemon_browser_tool(
+    async fn try_execute_in_daemon_tool(
         &self,
         req: &TurnStartRequest,
         tool_name: &str,
         args: &Value,
     ) -> Option<(String, bool, Option<DaemonBrowserToolMeta>)> {
+        let map_res = |r: Result<Value, (axum::http::StatusCode, &'static str, String)>| match r {
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.entry("status".to_string()).or_insert_with(|| json!("ok"));
+                    obj.insert("executionHost".to_string(), json!("daemon_in_process"));
+                }
+                (v.to_string(), false, None)
+            }
+            Err((_, code, msg)) => (
+                json!({ "status": "error", "ok": false, "error": code, "message": msg, "executionHost": "daemon_in_process" })
+                    .to_string(),
+                true,
+                None,
+            ),
+        };
+
+        match tool_name {
+            "daemon_exec" | "daemon_workspace_exec" => {
+                let cmd_str = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if cmd_str.is_empty() {
+                    return Some((json!({ "status": "error", "error": "missing command" }).to_string(), true, None));
+                }
+                let timeout_secs = args
+                    .get("timeout_secs")
+                    .or_else(|| args.get("timeoutSecs"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30)
+                    .clamp(1, 120);
+                let mut cmd = tokio::process::Command::new("/bin/sh");
+                cmd.arg("-lc")
+                    .arg(cmd_str)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                cmd.env_clear();
+                for key in DAEMON_EXEC_ENV_ALLOWLIST {
+                    if let Ok(val) = std::env::var(key) {
+                        cmd.env(key, val);
+                    }
+                }
+                #[cfg(unix)]
+                cmd.process_group(0);
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => return Some((json!({ "status": "error", "error": e.to_string() }).to_string(), true, None)),
+                };
+                let out = match crate::server::wait_child_bounded(
+                    &mut child,
+                    timeout_secs,
+                    MAX_EXEC_STDOUT_BYTES,
+                    MAX_EXEC_STDERR_BYTES,
+                )
+                .await
+                {
+                    Ok(crate::server::BoundedExecOutput::Finished {
+                        exit_code,
+                        stdout,
+                        stderr,
+                    }) => (
+                        json!({
+                            "status": if exit_code == 0 { "ok" } else { "error" },
+                            "exitCode": exit_code,
+                            "stdout": stdout.chars().take(6000).collect::<String>(),
+                            "stderr": stderr.chars().take(2000).collect::<String>(),
+                            "executionHost": "daemon_in_process",
+                        })
+                        .to_string(),
+                        exit_code != 0,
+                        None,
+                    ),
+                    Ok(crate::server::BoundedExecOutput::TimedOut) => (
+                        json!({ "status": "error", "error": "command timed out" }).to_string(),
+                        true,
+                        None,
+                    ),
+                    Err(e) => (
+                        json!({ "status": "error", "error": e.to_string() }).to_string(),
+                        true,
+                        None,
+                    ),
+                };
+                Some(out)
+            }
+            "daemon_host_status" => {
+                let routines = self.db.list_routines(false).await.unwrap_or_default();
+                let enabled_routines = routines.iter().filter(|r| r.enabled).count();
+                let mcp_servers = self.db.list_mcp_servers().await.unwrap_or_default();
+                let pending_approvals = self
+                    .db
+                    .list_effects(Some("pending_approval".to_string()))
+                    .await
+                    .unwrap_or_default()
+                    .len();
+                let running_turns = self.active_turn_summaries().await;
+                let browser_autonomy = req.effective_browser_autonomy();
+                Some((
+                    json!({
+                        "status": "ok",
+                        "executionHost": "daemon_in_process",
+                        "serverTimeMs": now_unix_millis(),
+                        "routinesCount": routines.len(),
+                        "enabledRoutinesCount": enabled_routines,
+                        "mcpServersCount": mcp_servers.len(),
+                        "pendingApprovalsCount": pending_approvals,
+                        "runningTurns": running_turns,
+                        "browserCapabilities": self.browser.capabilities(),
+                        "autonomy": {
+                            "browserAutonomy": browser_autonomy,
+                            "browserCommitPolicy": browser_autonomy,
+                            "turnRunnerCanAutoApprove": browser_autonomy == "full",
+                            "hitlAutoResume": true,
+                        },
+                        "noopGating": {
+                            "plainTextMarkers": ["KIRA_NOOP", "KIRA_NOOP:"],
+                            "customMarkerSupported": true,
+                            "jsonFields": ["noop", "action_taken", "notify", "status"],
+                            "oneShotOnActionSupported": true,
+                            "defaultRecurringScriptPolicy": "action_or_error"
+                        },
+                    })
+                    .to_string(),
+                    false,
+                    None,
+                ))
+            }
+            "daemon_fs_list" => Some(map_res(crate::server::handle_fs_list(&self.data_dir, args).await)),
+            "daemon_fs_read" => Some(map_res(crate::server::handle_fs_read(&self.data_dir, args).await)),
+            "kira_script_list" => Some(map_res(crate::server::handle_scripts_list(&self.db, args).await)),
+            "kira_script_inspect" => Some(map_res(crate::server::handle_scripts_inspect(&self.db, args).await)),
+            "kira_script_save" => Some(map_res(crate::server::handle_scripts_save(&self.db, args).await)),
+            "kira_script_patch" => Some(map_res(crate::server::handle_scripts_patch(&self.db, args).await)),
+            "kira_script_delete" => Some(map_res(crate::server::handle_scripts_delete(&self.db, args).await)),
+            "kira_script_run" => {
+                let script_id = args
+                    .get("script_id")
+                    .or_else(|| args.get("scriptId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if script_id.is_empty() {
+                    return Some((json!({ "status": "error", "error": "missing script_id" }).to_string(), true, None));
+                }
+                let script_args = args
+                    .get("args")
+                    .or_else(|| args.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let timeout_secs = args
+                    .get("timeout_secs")
+                    .or_else(|| args.get("timeoutSecs"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30)
+                    .clamp(1, 120);
+                Some(map_res(
+                    crate::server::run_saved_script_on_db(&self.db, script_id, &script_args, timeout_secs).await,
+                ))
+            }
+            "daemon_schedule_create" => {
+                let mut p = args.as_object().cloned().unwrap_or_default();
+                p.entry("space_id".to_string()).or_insert_with(|| json!(req.space_id));
+                p.entry("origin_chat_id".to_string()).or_insert_with(|| json!(req.chat_id));
+                Some(map_res(crate::server::handle_routines_upsert(&self.db, &Value::Object(p)).await))
+            }
+            "daemon_routine_update" => Some(map_res(crate::server::handle_routines_update(&self.db, args).await)),
+            "daemon_routine_list" | "daemon_schedule_list" => {
+                match self.db.list_routines(false).await {
+                    Ok(rows) => Some((
+                        json!({ "status": "ok", "routines": rows, "executionHost": "daemon_in_process" }).to_string(),
+                        false,
+                        None,
+                    )),
+                    Err(e) => Some((json!({ "status": "error", "error": e.to_string() }).to_string(), true, None)),
+                }
+            }
+            "daemon_routine_control" => {
+                let routine_id = args
+                    .get("routine_id")
+                    .or_else(|| args.get("routineId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if routine_id.is_empty() {
+                    return Some((json!({ "status": "error", "error": "missing routine_id" }).to_string(), true, None));
+                }
+                match action.as_str() {
+                    "pause" | "disable" => Some(map_res(
+                        self.db
+                            .set_routine_enabled(routine_id.clone(), false, now_unix_millis())
+                            .await
+                            .map(|u| json!({ "routineId": routine_id, "enabled": false, "updated": u }))
+                            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())),
+                    )),
+                    "resume" | "enable" => Some(map_res(
+                        self.db
+                            .set_routine_enabled(routine_id.clone(), true, now_unix_millis())
+                            .await
+                            .map(|u| json!({ "routineId": routine_id, "enabled": true, "updated": u }))
+                            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())),
+                    )),
+                    "delete" | "remove" => Some(map_res(
+                        self.db
+                            .delete_routine(routine_id.clone())
+                            .await
+                            .map(|d| json!({ "routineId": routine_id, "deleted": d }))
+                            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())),
+                    )),
+                    _ => Some(map_res(crate::server::handle_routines_update(&self.db, args).await)),
+                }
+            }
+            "daemon_routine_run" => {
+                let routine_id = args
+                    .get("routine_id")
+                    .or_else(|| args.get("routineId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let routines = self.db.list_routines(false).await.unwrap_or_default();
+                let Some(rt) = routines.into_iter().find(|r| r.routine_id == routine_id) else {
+                    return Some((json!({ "status": "error", "error": "not_found", "message": format!("unknown routine '{routine_id}'") }).to_string(), true, None));
+                };
+                let now = now_unix_millis();
+                let occ_id = crate::scheduler::deterministic_occurrence_id(&rt.routine_id, now);
+                let _ = self
+                    .db
+                    .ensure_occurrence(crate::db::ScheduledOccurrenceRow {
+                        occurrence_id: occ_id.clone(),
+                        routine_id: rt.routine_id.clone(),
+                        scheduled_for_ms: now,
+                        status: "pending".to_string(),
+                        started_at: None,
+                        finished_at: None,
+                        last_error: None,
+                        summary: None,
+                        raw_output: None,
+                    })
+                    .await;
+                match self.scheduler.execute_occurrence(&rt, &occ_id).await {
+                    Ok(crate::scheduler::StepExecutionOutcome::Completed { final_output }) => Some((
+                        json!({ "status": "ok", "occurrenceId": occ_id, "output": final_output.chars().take(4000).collect::<String>(), "executionHost": "daemon_in_process" }).to_string(),
+                        false,
+                        None,
+                    )),
+                    Ok(crate::scheduler::StepExecutionOutcome::AwaitingApproval { effect_id, step_index }) => Some((
+                        json!({ "status": "awaiting_approval", "occurrenceId": occ_id, "effectId": effect_id, "stepIndex": step_index, "executionHost": "daemon_in_process" }).to_string(),
+                        false,
+                        None,
+                    )),
+                    Err(e) => Some((json!({ "status": "error", "error": e.to_string() }).to_string(), true, None)),
+                }
+            }
+            "daemon_logs_read" => Some(map_res(crate::server::handle_logs_read(&self.db, args).await)),
+            "kira_thread_inspect" => Some(map_res(crate::server::handle_threads_inspect(&self.db, args).await)),
+            _ => None,
+        }
+    }
+
+    async fn try_execute_daemon_browser_tool(
+        &self,
+        req: &TurnStartRequest,
+        tool_name: &str,
+        args: &Value,
+        live: &Arc<Mutex<LiveTurnState>>,
+    ) -> Option<(String, bool, Option<DaemonBrowserToolMeta>)> {
         let mut params = match args {
             Value::Object(m) => m.clone(),
             _ => serde_json::Map::new(),
         };
-        // Security invariant: NEVER trust LLM-supplied `"approved"` flags, and NEVER auto-approve
-        // `browser_commit` inside TurnRunner without explicit human approval.
+        // Security invariant: NEVER trust LLM-supplied `"approved"` flags (top-level or nested in steps).
         params.remove("approved");
+        if let Some(Value::Array(steps)) = params.get_mut("steps") {
+            for s in steps.iter_mut() {
+                if let Some(so) = s.as_object_mut() {
+                    so.remove("approved");
+                }
+            }
+        }
         params.insert("spaceId".to_string(), json!(req.space_id));
         params.insert("profileId".to_string(), json!("default"));
-        if tool_name == "browser_commit" {
-            return Some((
-                json!({
-                    "status": "require_hitl",
-                    "error": "human_approval_required",
-                    "tool": "browser_commit",
-                    "target": "daemon",
-                    "message": "browser_commit requires explicit human approval and cannot be auto-approved by TurnRunner"
-                })
-                .to_string(),
-                true,
-                None,
-            ));
-        }
-        let rpc_method = match tool_name {
-            "browser_open" => "browser.open",
-            "browser_snapshot" => "browser.snapshot",
-            "browser_interact" => "browser.act",
-            "browser_close" => "browser.close",
-            _ => return None,
-        };
         if let Some(sid) = params.remove("snapshot_id") {
             params.insert("snapshotId".to_string(), sid);
         }
         if let Some(max_e) = params.remove("max_elements") {
             params.insert("maxElements".to_string(), max_e);
         }
+
+        let autonomy = req.effective_browser_autonomy();
+
+        if tool_name == "browser_commit" {
+            let idem_key = params
+                .get("idempotency_key")
+                .or_else(|| params.get("idempotencyKey"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|k| format!("{}:{k}", req.space_id));
+
+            if let Some(ref key) = idem_key {
+                let guard = self.browser_idempotency.lock().await;
+                if let Some((ts, prev)) = guard.get(key) {
+                    if now_unix_millis().saturating_sub(*ts) < 24 * 60 * 60 * 1000 {
+                        let mut cached = prev.clone();
+                        if let Some(obj) = cached.as_object_mut() {
+                            obj.insert("deduplicated".to_string(), json!(true));
+                        }
+                        return Some((cached.to_string(), false, None));
+                    }
+                }
+            }
+
+            if autonomy == "readonly" {
+                return Some((
+                    json!({
+                        "status": "error",
+                        "ok": false,
+                        "error": "browser_autonomy_readonly",
+                        "tool": "browser_commit",
+                        "target": "daemon",
+                        "message": "Browser autonomy is set to readonly; mutating commits are disabled."
+                    })
+                    .to_string(),
+                    true,
+                    None,
+                ));
+            }
+
+            if autonomy == "full" {
+                // Full browser autonomy: execute `browser.act` with internal approval while keeping
+                // kira-cdp's hard password/payment/OTP/CAPTCHA/SSRF takeover guards intact.
+                params.insert("approved".to_string(), json!(true));
+                return match self.browser.handle_rpc("browser.act", Value::Object(params)).await {
+                    Ok(mut val) => {
+                        strip_large_base64_for_llm(&mut val, false);
+                        let meta = extract_browser_meta("browser.act", &val);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("target".to_string(), json!("daemon"));
+                            obj.insert("autonomy_mode".to_string(), json!("full"));
+                            obj.insert("session_health".to_string(), json!("healthy"));
+                        }
+                        if let Some(ref key) = idem_key {
+                            let mut guard = self.browser_idempotency.lock().await;
+                            guard.insert(key.clone(), (now_unix_millis(), val.clone()));
+                        }
+                        Some((val.to_string(), false, meta))
+                    }
+                    Err(e) => Some((
+                        json!({ "status": "error", "ok": false, "error": e.to_string(), "target": "daemon", "retryable": true }).to_string(),
+                        true,
+                        None,
+                    )),
+                };
+            }
+
+            // `ask` mode: persist a real `daemon_effects` approval row, notify the user with a push
+            // & delta card, and register a waiter so `execute_turn_task` suspends & auto-resumes!
+            let effect_id = format!("eff_br_{:x}", now_unix_millis());
+            let now_ms = now_unix_millis();
+            let action_desc = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("commit");
+            let ref_desc = params.get("ref").and_then(Value::as_str).unwrap_or("");
+            let target_summary = if ref_desc.is_empty() {
+                format!("browser.{action_desc}")
+            } else {
+                format!("browser.{action_desc} ({ref_desc})")
+            };
+            let _ = self
+                .db
+                .create_effect(crate::db::DaemonEffectRow {
+                    effect_id: effect_id.clone(),
+                    occurrence_id: Some(req.turn_id.clone()),
+                    kind: "browser.commit".to_string(),
+                    target: target_summary.clone(),
+                    payload_json: json!({
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                        "browserParams": Value::Object(params.clone()),
+                    })
+                    .to_string(),
+                    expected_tool_digest: None,
+                    status: "pending_approval".to_string(),
+                    decision_by: None,
+                    decision_sig_hex: None,
+                    result_json: None,
+                    last_error: None,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                })
+                .await;
+
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut st = live.lock().await;
+                st.pending_approval_id = Some(effect_id.clone());
+                st.pending_approval_rx = Some(rx);
+                st.approval_waiters.insert(effect_id.clone(), tx);
+                st.push_delta(TurnDeltaItem {
+                    seq: 0,
+                    kind: "approval_required".to_string(),
+                    text: Some(format!("Approve {target_summary}?")),
+                    tool_name: Some("browser_commit".to_string()),
+                    call_id: None,
+                    args_json: Some(Value::Object(params).to_string()),
+                    ok: None,
+                    summary: Some(effect_id.clone()),
+                    duration_ms: None,
+                    browser_url: None,
+                    browser_title: None,
+                    browser_closed: None,
+                });
+            }
+
+            if let Ok(rec) = self
+                .db
+                .append_event(
+                    "effect.pending_approval",
+                    Some(req.turn_id.clone()),
+                    Some(req.chat_id.clone()),
+                    json!({
+                        "effectId": effect_id,
+                        "kind": "browser.commit",
+                        "target": target_summary,
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                    })
+                    .to_string(),
+                )
+                .await
+            {
+                let _ = self
+                    .scheduler
+                    .dispatch_event_push(DaemonPushEvent {
+                        seq: rec.seq.max(0) as u64,
+                        kind: "approval_required".to_string(),
+                        title: "Approval needed".to_string(),
+                        body: format!("Approve {target_summary}?"),
+                        category: "KIRA_APPROVAL".to_string(),
+                        thread_id: Some(req.chat_id.clone()),
+                        space_id: Some(req.space_id.clone()),
+                        chat_id: Some(req.chat_id.clone()),
+                        effect_id: Some(effect_id.clone()),
+                        deep_link: format!("kira://chat/{}?space={}", req.chat_id, req.space_id),
+                        force_immediate: true,
+                        priority: Some("high".to_string()),
+                    })
+                    .await;
+            }
+
+            return Some((
+                json!({
+                    "status": "require_hitl",
+                    "ok": false,
+                    "approval_id": effect_id,
+                    "effect_id": effect_id,
+                    "error": "human_approval_required",
+                    "tool": "browser_commit",
+                    "target": "daemon",
+                    "message": "Persisted approval request created; turn will auto-resume once approved or denied."
+                })
+                .to_string(),
+                true,
+                None,
+            ));
+        }
+
+        let rpc_method = match tool_name {
+            "browser_open" => "browser.open",
+            "browser_snapshot" => "browser.snapshot",
+            "browser_interact" => "browser.act",
+            "browser_close" => "browser.close",
+            "browser_wait_for" => "browser.wait_for",
+            "browser_batch" => "browser.batch",
+            "browser_dom_query" => "browser.dom_query",
+            "browser_screenshot" => "browser.screenshot",
+            "browser_network_log" => "browser.network_log",
+            "browser_cookie_status" => "browser.cookie_status",
+            _ => return None,
+        };
+        if (rpc_method == "browser.act" || rpc_method == "browser.batch") && autonomy == "full" {
+            params.insert("approved".to_string(), json!(true));
+        }
         match self.browser.handle_rpc(rpc_method, Value::Object(params)).await {
             Ok(mut val) => {
-                let meta = if rpc_method == "browser.close" {
-                    Some(DaemonBrowserToolMeta {
-                        url: None,
-                        title: None,
-                        closed: Some(true),
-                    })
-                } else {
-                    let snap = val.get("snapshot").unwrap_or(&val);
-                    let url = snap
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let title = snap
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                    if url.is_some() {
-                        Some(DaemonBrowserToolMeta {
-                            url,
-                            title,
-                            closed: Some(false),
-                        })
-                    } else {
-                        None
-                    }
-                };
+                // Opus Item 1 P0 fix: strip huge base64 screenshot payloads so `status: require_hitl`
+                // or action outcomes are NEVER truncated off the 12,000-char tool result window!
+                strip_large_base64_for_llm(&mut val, rpc_method == "browser.screenshot");
+                let meta = extract_browser_meta(rpc_method, &val);
+                let is_hitl = val.get("status").and_then(Value::as_str) == Some("require_hitl")
+                    || val.get("status").and_then(Value::as_str) == Some("require_human_takeover");
                 if let Some(obj) = val.as_object_mut() {
+                    obj.entry("status".to_string()).or_insert_with(|| json!("ok"));
                     obj.insert("target".to_string(), json!("daemon"));
                     obj.insert("session_health".to_string(), json!("healthy"));
+                    if rpc_method == "browser.snapshot" || rpc_method == "browser.open" {
+                        obj.insert("autonomy_mode".to_string(), json!(autonomy));
+                        obj.insert("browser_commit_policy".to_string(), json!(autonomy));
+                        obj.insert("turn_runner_can_auto_approve".to_string(), json!(autonomy == "full"));
+                    }
                 }
-                Some((val.to_string(), false, meta))
+                Some((val.to_string(), is_hitl, meta))
             }
             Err(e) => Some((
-                json!({ "error": e.to_string(), "target": "daemon", "retryable": true }).to_string(),
+                json!({ "status": "error", "ok": false, "error": e.to_string(), "target": "daemon", "retryable": true }).to_string(),
                 true,
                 None,
             )),
@@ -1571,6 +2235,8 @@ impl TurnRunner {
             if !api_key.is_empty() {
                 http_req = http_req.header("x-goog-api-key", api_key);
             }
+            let opencode_session = opencode_session_id_for_chat(&req.chat_id, &req.turn_id);
+            http_req = apply_openai_compat_headers(http_req, &url, &opencode_session);
             let r = http_req
                 .send()
                 .await
@@ -1710,7 +2376,14 @@ impl TurnRunner {
         for idx in keys {
             if let Some((cid, name, args_str)) = partial_calls.remove(&idx) {
                 if !name.is_empty() {
-                    let args_val = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                    let args_val = if args_str.trim().is_empty() {
+                        json!({})
+                    } else {
+                        match serde_json::from_str::<Value>(&args_str) {
+                            Ok(v) => v,
+                            Err(e) => json!({ "__kira_malformed_args_error": e.to_string() }),
+                        }
+                    };
                     out.tool_calls.push(ParsedToolCall {
                         call_id: cid,
                         name,
@@ -1752,18 +2425,28 @@ impl TurnRunner {
             "messages": msgs,
         });
         if !req.system_prompt.trim().is_empty() {
-            body["system"] = json!(req.system_prompt);
+            body["system"] = json!([{
+                "type": "text",
+                "text": req.system_prompt,
+                "cache_control": { "type": "ephemeral" }
+            }]);
         }
         if !req.tools.is_empty() {
+            let last_idx = req.tools.len().saturating_sub(1);
             let tools: Vec<Value> = req
                 .tools
                 .iter()
-                .map(|t| {
-                    json!({
+                .enumerate()
+                .map(|(idx, t)| {
+                    let mut tool_obj = json!({
                         "name": t.name,
                         "description": t.description,
                         "input_schema": if t.input_schema.is_object() { t.input_schema.clone() } else { json!({"type": "object", "properties": {}}) },
-                    })
+                    });
+                    if idx == last_idx {
+                        tool_obj["cache_control"] = json!({ "type": "ephemeral" });
+                    }
+                    tool_obj
                 })
                 .collect();
             body["tools"] = Value::Array(tools);
@@ -1771,11 +2454,16 @@ impl TurnRunner {
                 body["tool_choice"] = json!({ "type": "none" });
             }
         }
-        let resp = http
-            .post(&url)
-            .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
+        let opencode_session = opencode_session_id_for_chat(&req.chat_id, &req.turn_id);
+        let http_req = apply_openai_compat_headers(
+            http.post(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body),
+            &url,
+            &opencode_session,
+        );
+        let resp = http_req
             .send()
             .await
             .map_err(|e| format!("anthropic network: {e}"))?;
@@ -2067,6 +2755,65 @@ async fn process_openai_sse_line(
     }
 }
 
+fn normalize_args_for_loop_sig(args: &Value) -> String {
+    match args {
+        Value::Object(map) => {
+            let mut filtered = serde_json::Map::new();
+            for (k, v) in map {
+                if k != "snapshot_id" && k != "snapshotId" && k != "idempotency_key" && k != "idempotencyKey" {
+                    filtered.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(filtered).to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn strip_large_base64_for_llm(val: &mut Value, keep_small_screenshot: bool) {
+    if let Some(obj) = val.as_object_mut() {
+        for key in ["annotatedScreenshotBase64", "screenshotBase64", "base64"] {
+            if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+                let len = raw.len();
+                if !keep_small_screenshot || len > 4_096 {
+                    obj.remove(key);
+                    obj.insert(format!("{key}Omitted"), json!(true));
+                    obj.insert(format!("{key}Bytes"), json!(len));
+                }
+            }
+        }
+    }
+}
+
+fn extract_browser_meta(rpc_method: &str, val: &Value) -> Option<DaemonBrowserToolMeta> {
+    if rpc_method == "browser.close" {
+        return Some(DaemonBrowserToolMeta {
+            url: None,
+            title: None,
+            closed: Some(true),
+        });
+    }
+    let snap = val.get("snapshot").unwrap_or(val);
+    let url = snap
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let title = snap
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    if url.is_some() {
+        Some(DaemonBrowserToolMeta {
+            url,
+            title,
+            closed: Some(false),
+        })
+    } else {
+        None
+    }
+}
+
 struct DaemonBrowserToolMeta {
     url: Option<String>,
     title: Option<String>,
@@ -2213,6 +2960,8 @@ mod tests {
                 notify_policy: "every_turn".into(),
                 notify_threshold_secs: 15,
                 phone_connected: false,
+                browser_autonomy: "ask".into(),
+                approval_policy: None,
             })
             .await
             .unwrap();
@@ -2407,6 +3156,8 @@ mod tests {
                 notify_policy: "approvals_errors_only".into(),
                 notify_threshold_secs: 15,
                 phone_connected: true,
+                browser_autonomy: "ask".into(),
+                approval_policy: None,
             })
             .await
             .unwrap();
@@ -2546,6 +3297,8 @@ mod tests {
                 notify_policy: "approvals_errors_only".into(),
                 notify_threshold_secs: 15,
                 phone_connected: true,
+                browser_autonomy: "ask".into(),
+                approval_policy: None,
             })
             .await
             .unwrap();
@@ -2700,6 +3453,8 @@ mod tests {
                 notify_policy: "every_turn".into(),
                 notify_threshold_secs: 15,
                 phone_connected: true,
+                browser_autonomy: "ask".into(),
+                approval_policy: None,
             })
             .await
             .unwrap();
@@ -2846,6 +3601,8 @@ mod tests {
                 notify_policy: "every_turn".into(),
                 notify_threshold_secs: 15,
                 phone_connected: true,
+                browser_autonomy: "ask".into(),
+                approval_policy: None,
             })
             .await
             .unwrap();
@@ -2933,11 +3690,19 @@ mod tests {
             notify_policy: "every_turn".into(),
             notify_threshold_secs: 15,
             phone_connected: false,
+            browser_autonomy: "ask".into(),
+            approval_policy: None,
         };
         let (seq_tx, _seq_rx) = watch::channel(0u64);
         let live = Arc::new(Mutex::new(LiveTurnState {
+            chat_id: "chat_sec".into(),
+            space_id: "space_sec".into(),
             status: "running".into(),
             model_id: "gpt-4o".into(),
+            current_tool: None,
+            pending_approval_id: None,
+            pending_approval_rx: None,
+            approval_waiters: HashMap::new(),
             reply_text: String::new(),
             thinking_text: String::new(),
             error_text: None,
@@ -3000,7 +3765,64 @@ mod tests {
         assert!(commit_err);
         let commit_val: Value = serde_json::from_str(&commit_res).unwrap();
         assert_eq!(commit_val["status"], json!("require_hitl"));
-        assert_eq!(captured_params.lock().await.len(), 1, "browser_commit must not call browser.act");
+        assert!(commit_val["approval_id"].as_str().is_some(), "ask mode must persist a real approval_id");
+        assert_eq!(captured_params.lock().await.len(), 1, "browser_commit must not call browser.act in ask mode");
+
+        // 4. `browser_commit` in `full` mode executes browser.act with approved=true and deduplicates idempotency_key
+        let mut full_req = req.clone();
+        full_req.browser_autonomy = "full".into();
+        let (full_res, full_err, _) = runner
+            .execute_tool(
+                &full_req,
+                "c_full_1",
+                "browser_commit",
+                &json!({ "action": "click", "ref": "e2", "idempotency_key": "idem_1" }),
+                &live,
+            )
+            .await;
+        assert!(!full_err, "full mode commit should succeed: {full_res}");
+        assert_eq!(captured_params.lock().await.len(), 2);
+        let (dedup_res, dedup_err, _) = runner
+            .execute_tool(
+                &full_req,
+                "c_full_2",
+                "browser_commit",
+                &json!({ "action": "click", "ref": "e2", "idempotency_key": "idem_1" }),
+                &live,
+            )
+            .await;
+        assert!(!dedup_err);
+        let dedup_val: Value = serde_json::from_str(&dedup_res).unwrap();
+        assert_eq!(dedup_val["deduplicated"], json!(true));
+        assert_eq!(captured_params.lock().await.len(), 2, "idempotency_key must prevent duplicate browser.act");
+
+        // 5. `browser_commit` in `readonly` mode rejects cleanly without invoking browser.act
+        let mut ro_req = req.clone();
+        ro_req.browser_autonomy = "readonly".into();
+        let (ro_res, ro_err, _) = runner
+            .execute_tool(&ro_req, "c_ro", "browser_commit", &json!({ "action": "click", "ref": "e2" }), &live)
+            .await;
+        assert!(ro_err);
+        assert_eq!(serde_json::from_str::<Value>(&ro_res).unwrap()["error"], json!("browser_autonomy_readonly"));
+
+        // 6. Direct in-daemon routing works with phone_connected = false (zero phone_offline)
+        let mut script_req = req.clone();
+        script_req.tools.push(TurnToolSpec { name: "kira_script_save".into(), description: "".into(), input_schema: json!({}) });
+        script_req.tools.push(TurnToolSpec { name: "kira_script_inspect".into(), description: "".into(), input_schema: json!({}) });
+        script_req.tools.push(TurnToolSpec { name: "kira_script_patch".into(), description: "".into(), input_schema: json!({}) });
+        let (save_res, save_err, _) = runner
+            .execute_tool(&script_req, "c_s1", "kira_script_save", &json!({ "script_id": "demo_s", "runtime": "sh", "source": "echo hello\necho world\n" }), &live)
+            .await;
+        assert!(!save_err, "in-daemon kira_script_save failed: {save_res}");
+        let (patch_res, patch_err, _) = runner
+            .execute_tool(&script_req, "c_s2", "kira_script_patch", &json!({ "script_id": "demo_s", "old_text": "hello", "new_text": "kira" }), &live)
+            .await;
+        assert!(!patch_err, "in-daemon kira_script_patch failed: {patch_res}");
+        let (insp_res, insp_err, _) = runner
+            .execute_tool(&script_req, "c_s3", "kira_script_inspect", &json!({ "script_id": "demo_s", "part": "source" }), &live)
+            .await;
+        assert!(!insp_err, "in-daemon kira_script_inspect failed: {insp_res}");
+        assert!(insp_res.contains("echo kira"));
     }
 
     #[test]

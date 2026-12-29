@@ -1872,8 +1872,8 @@ dependencies = [
 
 [[package]]
 name = "kira-cdp"
-version = "0.1.0"
-source = "git+https://github.com/kira-bots/kira-cdp.git?tag=v0.1.0#f058775ea3cbf46e3e2efa93cf3536a5809dc072"
+version = "0.2.0-rc.2"
+source = "git+https://github.com/kira-bots/kira-cdp.git?tag=v0.2.0-rc.2#b4b01fcb8f15ee6261c8121058e54f624ac52084"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "kira-daemon"
-version = "0.2.3"
+version = "0.2.4-rc.1"
 dependencies = [
  "argon2 0.5.3",
  "async-trait",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "kira-ssh-bridge"
-version = "0.2.3"
+version = "0.2.4-rc.1"
 dependencies = [
  "base64 0.22.1",
  "hex",

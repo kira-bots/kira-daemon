@@ -700,14 +700,132 @@ pub enum RoutineOutcomeKind {
     Error { summary: String },
 }
 
-/// Classifies a routine's raw output (structured JSON or plain text) into `Noop`, `Action`, or `Error`,
-/// and formats a concise human-readable summary so chat cards and push notifications stay clean and quiet
-/// during idle polling checks (e.g. `no_new_replies`).
-pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> RoutineOutcomeKind {
-    let trimmed = raw_output.trim();
+fn strip_invisible_controls(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{FEFF}'
+                    | '\u{200B}'
+                    | '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect()
+}
+
+/// Parses an explicit `KIRA_NOOP`, `KIRA_ACTION`, or `KIRA_ERROR` prefix line (case-insensitive,
+/// supporting ASCII `:` and full-width `：`, optional payload, and Arabic/multiline output).
+fn parse_kira_marker_line(line: &str) -> Option<(&'static str, String)> {
+    let cleaned = strip_invisible_controls(line);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
-        return RoutineOutcomeKind::Noop {
-            summary: "Checked — no output.".to_string(),
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    for (prefix, tag) in [
+        ("KIRA_NOOP", "NOOP"),
+        ("KIRA_ACTION", "ACTION"),
+        ("KIRA_ERROR", "ERROR"),
+    ] {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            let orig_rest = &trimmed[prefix.len()..];
+            let next_char = orig_rest.chars().next();
+            if next_char.is_none()
+                || matches!(next_char, Some(':' | '：' | ' ' | '\t' | '-' | '—' | '|'))
+            {
+                let payload = orig_rest
+                    .trim_start_matches(|c: char| matches!(c, ':' | '：' | ' ' | '\t' | '-' | '—' | '|'))
+                    .trim()
+                    .to_string();
+                let _ = rest;
+                return Some((tag, payload));
+            }
+        }
+    }
+    None
+}
+
+/// Classifies a routine's raw output (structured JSON or plain text) into `Noop`, `Action`, or `Error`,
+/// returning both the outcome and the matched rule name for forensic logs (`diagnostics.export`).
+pub fn classify_routine_outcome_with_marker(
+    routine_name: &str,
+    raw_output: &str,
+    custom_noop_marker: Option<&str>,
+) -> (RoutineOutcomeKind, &'static str) {
+    let cleaned_all = strip_invisible_controls(raw_output);
+    let trimmed = cleaned_all.trim();
+    if trimmed.is_empty() {
+        return (
+            RoutineOutcomeKind::Noop {
+                summary: "Checked — no output.".to_string(),
+            },
+            "empty_output",
+        );
+    }
+
+    // 1. Custom per-routine no-op marker (case-insensitive match on any line or substring).
+    if let Some(marker) = custom_noop_marker.map(str::trim).filter(|m| !m.is_empty()) {
+        let marker_lower = marker.to_ascii_lowercase();
+        if trimmed.to_ascii_lowercase().contains(&marker_lower) {
+            return (
+                RoutineOutcomeKind::Noop {
+                    summary: trimmed.chars().take(240).collect(),
+                },
+                "custom_noop_marker",
+            );
+        }
+    }
+
+    // 2. Explicit plain-text KIRA_NOOP / KIRA_ACTION / KIRA_ERROR markers anywhere on first, last,
+    //    or any non-empty line (including Arabic / multiline stdout like `KIRA_NOOP: مراقب X متوقف مؤقتاً`).
+    let non_empty_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if let Some((tag, payload)) = non_empty_lines
+        .first()
+        .and_then(|l| parse_kira_marker_line(l))
+        .or_else(|| non_empty_lines.last().and_then(|l| parse_kira_marker_line(l)))
+        .or_else(|| non_empty_lines.iter().find_map(|l| parse_kira_marker_line(l)))
+    {
+        return match tag {
+            "NOOP" => (
+                RoutineOutcomeKind::Noop {
+                    summary: if payload.is_empty() {
+                        "No action (KIRA_NOOP)".to_string()
+                    } else {
+                        payload.chars().take(240).collect()
+                    },
+                },
+                "plain_text_kira_noop",
+            ),
+            "ERROR" => (
+                RoutineOutcomeKind::Error {
+                    summary: if payload.is_empty() {
+                        "Routine reported KIRA_ERROR".to_string()
+                    } else {
+                        payload.chars().take(240).collect()
+                    },
+                },
+                "plain_text_kira_error",
+            ),
+            _ => (
+                RoutineOutcomeKind::Action {
+                    summary: if payload.is_empty() {
+                        trimmed.chars().take(800).collect()
+                    } else {
+                        payload.chars().take(800).collect()
+                    },
+                },
+                "plain_text_kira_action",
+            ),
         };
     }
 
@@ -761,12 +879,31 @@ pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> Routine
             } else {
                 "Error: ".to_string()
             };
-            return RoutineOutcomeKind::Error {
-                summary: format!("{prefix}{}", detail.chars().take(240).collect::<String>()),
-            };
+            return (
+                RoutineOutcomeKind::Error {
+                    summary: format!("{prefix}{}", detail.chars().take(240).collect::<String>()),
+                },
+                "json_error",
+            );
         }
 
-        // Check explicit action outputs first (e.g. `replied: [...]`, `actions: [...]`, `sent: [...]`).
+        // Honor explicit JSON no-op / suppress flags BEFORE inspecting action arrays (Item 11).
+        let explicit_noop = map.get("noop").and_then(Value::as_bool) == Some(true)
+            || map.get("notify").and_then(Value::as_bool) == Some(false)
+            || map.get("action_taken").and_then(Value::as_bool) == Some(false);
+        if explicit_noop {
+            let summary = map
+                .get("summary")
+                .or_else(|| map.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "No action (noop flag)".to_string());
+            return (RoutineOutcomeKind::Noop { summary }, "json_explicit_noop");
+        }
+
+        // Check explicit action outputs (e.g. `replied: [...]`, `actions: [...]`, `sent: [...]`).
         if let Some(replied) = map.get("replied").and_then(Value::as_array).filter(|a| !a.is_empty()) {
             let targets: Vec<String> = replied
                 .iter()
@@ -797,14 +934,17 @@ pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> Routine
                 .and_then(Value::as_str)
                 .map(|s| format!(" — {}", s.trim()))
                 .unwrap_or_default();
-            return RoutineOutcomeKind::Action {
-                summary: format!(
-                    "Replied to {}{extra} ({} new {}){reply_text_hint}",
-                    targets.join(", "),
-                    replied.len(),
-                    if replied.len() == 1 { "reply" } else { "replies" }
-                ),
-            };
+            return (
+                RoutineOutcomeKind::Action {
+                    summary: format!(
+                        "Replied to {}{extra} ({} new {}){reply_text_hint}",
+                        targets.join(", "),
+                        replied.len(),
+                        if replied.len() == 1 { "reply" } else { "replies" }
+                    ),
+                },
+                "json_replied_action",
+            );
         }
 
         if let Some(actions) = map
@@ -821,20 +961,20 @@ pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> Routine
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            return RoutineOutcomeKind::Action {
-                summary: custom.unwrap_or_else(|| {
-                    format!(
-                        "{routine_name}: completed {} {}",
-                        actions.len(),
-                        if actions.len() == 1 { "action" } else { "actions" }
-                    )
-                }),
-            };
+            return (
+                RoutineOutcomeKind::Action {
+                    summary: custom.unwrap_or_else(|| {
+                        format!(
+                            "{routine_name}: completed {} {}",
+                            actions.len(),
+                            if actions.len() == 1 { "action" } else { "actions" }
+                        )
+                    }),
+                },
+                "json_actions_nonempty",
+            );
         }
 
-        let explicit_noop = map.get("noop").and_then(Value::as_bool) == Some(true)
-            || map.get("notify").and_then(Value::as_bool) == Some(false)
-            || map.get("action_taken").and_then(Value::as_bool) == Some(false);
         let status_lower = map
             .get("status")
             .and_then(Value::as_str)
@@ -846,6 +986,7 @@ pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> Routine
                 | "noop"
                 | "no_op"
                 | "idle"
+                | "waiting"
                 | "unchanged"
                 | "nothing_to_do"
                 | "no_changes"
@@ -862,7 +1003,7 @@ pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> Routine
             has_zero_counter || has_empty_list
         };
 
-        if explicit_noop || idle_status || zero_action_signals {
+        if idle_status || zero_action_signals {
             let summary = map
                 .get("summary")
                 .or_else(|| map.get("message"))
@@ -877,7 +1018,7 @@ pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> Routine
                         "No new items".to_string()
                     }
                 });
-            return RoutineOutcomeKind::Noop { summary };
+            return (RoutineOutcomeKind::Noop { summary }, "json_idle_status");
         }
 
         let human = map
@@ -888,12 +1029,22 @@ pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> Routine
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| trimmed.chars().take(400).collect());
-        return RoutineOutcomeKind::Action { summary: human };
+        return (RoutineOutcomeKind::Action { summary: human }, "json_default_action");
     }
 
-    RoutineOutcomeKind::Action {
-        summary: trimmed.chars().take(800).collect(),
-    }
+    (
+        RoutineOutcomeKind::Action {
+            summary: trimmed.chars().take(800).collect(),
+        },
+        "plain_text_default_action",
+    )
+}
+
+/// Classifies a routine's raw output (structured JSON or plain text) into `Noop`, `Action`, or `Error`,
+/// and formats a concise human-readable summary so chat cards and push notifications stay clean and quiet
+/// during idle polling checks (e.g. `no_new_replies`, `KIRA_NOOP:`).
+pub fn classify_routine_outcome(routine_name: &str, raw_output: &str) -> RoutineOutcomeKind {
+    classify_routine_outcome_with_marker(routine_name, raw_output, None).0
 }
 
 /// Seals a `kira-push-v1` E2EE push notification envelope wire-compatible with KMP `EncryptedPushEnvelope`
@@ -1119,15 +1270,17 @@ impl RoutineScheduler {
         }
     }
 
-    /// Evaluates all enabled routines at `now_ms`, persisting deterministic occurrences and executing due ones.
+    /// Evaluates all enabled routines at `now_ms`, persisting deterministic occurrences and executing due ones
+    /// concurrently (up to 4 routines in parallel so one slow script never delays other schedules).
     pub async fn tick_at(&self, now_ms: i64) -> Result<usize, SchedulerError> {
+        use futures_util::stream::{self, StreamExt};
         let routines = self
             .db
             .list_routines(true)
             .await
             .map_err(|e| SchedulerError::Db(e.to_string()))?;
-        let mut executed = 0usize;
 
+        let mut work_items: Vec<(RoutineRow, Vec<String>, bool)> = Vec::new();
         for routine in routines {
             let last_ms = self
                 .db
@@ -1151,7 +1304,7 @@ impl RoutineScheduler {
             ) {
                 Ok(p) => p,
                 Err(err) => {
-                    tracing::warn!(routine_id = %routine.routine_id, error = %err, "skipping invalid routine schedule");
+                    tracing::warn!(routine_id = %routine.routine_id, error = %err, "disabling invalid routine schedule to prevent retry storm");
                     let _ = self
                         .db
                         .record_routine_run(
@@ -1162,10 +1315,15 @@ impl RoutineScheduler {
                             now_ms,
                         )
                         .await;
+                    let _ = self
+                        .db
+                        .set_routine_enabled(routine.routine_id.clone(), false, now_ms)
+                        .await;
                     continue;
                 }
             };
 
+            let mut due_ids = Vec::new();
             for item in planned {
                 let status = match item.action {
                     OccurrencePlanAction::Run => "pending",
@@ -1193,35 +1351,47 @@ impl RoutineScheduler {
                     .map_err(|e| SchedulerError::Db(e.to_string()))?;
 
                 if inserted && item.action == OccurrencePlanAction::Run {
-                    let run_res = self.execute_occurrence(&routine, &item.occurrence_id).await;
-                    if is_one_shot {
-                        let mut disabled = routine.clone();
-                        disabled.enabled = false;
-                        disabled.updated_at = now_unix_millis();
-                        match &run_res {
-                            Ok(StepExecutionOutcome::Completed { .. }) => {
-                                disabled.last_run_at = Some(disabled.updated_at);
-                                disabled.last_status = Some("completed".to_string());
-                                disabled.last_error = None;
-                            }
-                            Ok(StepExecutionOutcome::AwaitingApproval { .. }) => {
-                                disabled.last_run_at = Some(disabled.updated_at);
-                                disabled.last_status = Some("awaiting_approval".to_string());
-                                disabled.last_error = None;
-                            }
-                            Err(err) => {
-                                disabled.last_run_at = Some(disabled.updated_at);
-                                disabled.last_status = Some("failed".to_string());
-                                disabled.last_error = Some(err.to_string());
-                            }
-                        }
-                        let _ = self.db.upsert_routine(disabled).await;
-                    }
-                    executed += 1;
+                    due_ids.push(item.occurrence_id);
                 }
             }
+            if !due_ids.is_empty() {
+                work_items.push((routine, due_ids, is_one_shot));
+            }
         }
-        Ok(executed)
+
+        let counts: Vec<usize> = stream::iter(work_items)
+            .map(|(routine, occ_ids, is_one_shot)| async move {
+                let mut ran = 0usize;
+                for occ_id in occ_ids {
+                    let run_res = self.execute_occurrence(&routine, &occ_id).await;
+                    if is_one_shot {
+                        // Use targeted disable instead of full upsert so concurrent routine edits are never clobbered.
+                        let _ = self
+                            .db
+                            .set_routine_enabled(routine.routine_id.clone(), false, now_unix_millis())
+                            .await;
+                        if let Err(err) = &run_res {
+                            let _ = self
+                                .db
+                                .record_routine_run(
+                                    routine.routine_id.clone(),
+                                    now_unix_millis(),
+                                    "failed".to_string(),
+                                    Some(err.to_string()),
+                                    now_unix_millis(),
+                                )
+                                .await;
+                        }
+                    }
+                    ran += 1;
+                }
+                ran
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+        Ok(counts.into_iter().sum())
     }
 
     /// Executes (or resumes from checkpoints) a routine occurrence, enforcing hard HITL pause on consequential/tainted writes.
@@ -1636,12 +1806,25 @@ impl RoutineScheduler {
         }
 
         let finished_at = now_unix_millis();
-        let outcome = classify_routine_outcome(&routine.name, &prev_output);
+        let (outcome, matched_rule) = classify_routine_outcome_with_marker(
+            &routine.name,
+            &prev_output,
+            routine.noop_marker.as_deref(),
+        );
         let notify_policy = routine.notify_policy.trim().to_ascii_lowercase();
         let (is_noop, is_action, is_outcome_error, human_summary) = match outcome {
             RoutineOutcomeKind::Noop { summary } => (true, false, false, summary),
             RoutineOutcomeKind::Action { summary } => (false, true, false, summary),
             RoutineOutcomeKind::Error { summary } => (false, false, true, summary),
+        };
+        let one_shot_disabled = if routine.one_shot_on_action && is_action {
+            let _ = self
+                .db
+                .set_routine_enabled(routine.routine_id.clone(), false, finished_at)
+                .await;
+            true
+        } else {
+            false
         };
         let should_notify = match notify_policy.as_str() {
             "errors_only" => is_outcome_error,
@@ -1741,6 +1924,8 @@ impl RoutineScheduler {
                     "max_stored_runs": routine.max_stored_runs,
                     "run_count": routine.run_count + 1,
                     "outcome_kind": if is_outcome_error { "error" } else if is_noop { "noop" } else { "action" },
+                    "matched_rule": matched_rule,
+                    "one_shot_disabled": one_shot_disabled,
                     "output_preview": clean_preview,
                     "raw_output": raw_preview,
                     "error": if is_outcome_error { Some(clean_preview.clone()) } else { None },
@@ -2135,15 +2320,28 @@ impl RoutineScheduler {
                 .as_deref()
                 .unwrap_or("https://api.anthropic.com");
             let (client, base) = self.llm_client_for_base(raw_base, cfg!(test)).await?;
-            let resp = client
-                .post(format!("{base}/v1/messages"))
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&json!({
-                    "model": model,
-                    "max_tokens": 1024,
-                    "messages": [{ "role": "user", "content": prompt }]
-                }))
+            let url = if base.ends_with("/messages") {
+                base.clone()
+            } else if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            };
+            let opencode_session = format!("kira-schedule-{routine_id}");
+            let req_builder = crate::turn_runner::apply_openai_compat_headers(
+                client
+                    .post(&url)
+                    .header("x-api-key", api_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&json!({
+                        "model": model,
+                        "max_tokens": 1024,
+                        "messages": [{ "role": "user", "content": prompt }]
+                    })),
+                &url,
+                &opencode_session,
+            );
+            let resp = req_builder
                 .send()
                 .await
                 .map_err(|e| SchedulerError::Execution(format!("anthropic request failed: {e}")))?;
@@ -2624,6 +2822,9 @@ mod tests {
             last_output_summary: None,
             priority: "medium".into(),
             max_stored_runs: 50,
+            noop_marker: None,
+            one_shot_on_action: false,
+            idempotency_key: None,
         };
         db.upsert_routine(routine.clone()).await.unwrap();
         let occ_id = deterministic_occurrence_id("rt_1", now);
@@ -2805,6 +3006,9 @@ mod tests {
             last_output_summary: None,
             priority: "medium".into(),
             max_stored_runs: 50,
+            noop_marker: None,
+            one_shot_on_action: false,
+            idempotency_key: None,
         })
         .await
         .unwrap();
@@ -2838,6 +3042,9 @@ mod tests {
             last_output_summary: None,
             priority: "medium".into(),
             max_stored_runs: 50,
+            noop_marker: None,
+            one_shot_on_action: false,
+            idempotency_key: None,
         })
         .await
         .unwrap();
@@ -3191,6 +3398,9 @@ mod tests {
             last_output_summary: None,
             priority: "high".into(),
             max_stored_runs: 50,
+            noop_marker: None,
+            one_shot_on_action: false,
+            idempotency_key: None,
         };
         db.upsert_routine(noop_routine.clone()).await.unwrap();
         let occ1 = deterministic_occurrence_id("rt_x_monitor", now);
@@ -3494,6 +3704,9 @@ mod tests {
             last_output_summary: None,
             priority: "medium".into(),
             max_stored_runs: 50,
+            noop_marker: None,
+            one_shot_on_action: false,
+            idempotency_key: None,
         };
         db.upsert_routine(routine.clone()).await.unwrap();
         let occ_id = deterministic_occurrence_id("rt_tainted_script", now);
@@ -3732,6 +3945,9 @@ mod tests {
             last_output_summary: None,
             priority: "low".into(),
             max_stored_runs: 3,
+            noop_marker: None,
+            one_shot_on_action: false,
+            idempotency_key: None,
         };
         db.upsert_routine(routine.clone()).await.unwrap();
 
@@ -3805,5 +4021,36 @@ mod tests {
         }
 
         server_task.abort();
+    }
+
+    #[test]
+    fn classify_routine_outcome_recognizes_plain_text_kira_noop_arabic_multiline_and_custom_markers() {
+        let (arabic_noop, rule) = classify_routine_outcome_with_marker(
+            "x_reply_monitor_every_2m",
+            "\u{FEFF}\u{200F}KIRA_NOOP: مراقب X متوقف مؤقتاً (/home: HTTP 200 (arkose))\n",
+            None,
+        );
+        assert!(matches!(arabic_noop, RoutineOutcomeKind::Noop { .. }));
+        assert_eq!(rule, "plain_text_kira_noop");
+
+        let (bare_noop, _) = classify_routine_outcome_with_marker("poll", "checking...\nKIRA_NOOP\n", None);
+        assert!(matches!(bare_noop, RoutineOutcomeKind::Noop { .. }));
+
+        let (custom, custom_rule) = classify_routine_outcome_with_marker(
+            "price_wait",
+            "Current BTC $85000 — WAIT_CONDITION_NOT_MET",
+            Some("WAIT_CONDITION_NOT_MET"),
+        );
+        assert!(matches!(custom, RoutineOutcomeKind::Noop { .. }));
+        assert_eq!(custom_rule, "custom_noop_marker");
+
+        // Explicit JSON notify:false must take precedence over non-empty actions array.
+        let (json_suppress, jrule) = classify_routine_outcome_with_marker(
+            "quiet",
+            r#"{"ok":true,"notify":false,"actions":["checked"]}"#,
+            None,
+        );
+        assert!(matches!(json_suppress, RoutineOutcomeKind::Noop { .. }));
+        assert_eq!(jrule, "json_explicit_noop");
     }
 }

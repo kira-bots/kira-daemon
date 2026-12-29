@@ -106,6 +106,29 @@ pub struct RoutineRow {
     /// Maximum execution history rows kept in SQLite for this schedule (default 50).
     #[serde(default = "default_max_stored_runs")]
     pub max_stored_runs: i64,
+    /// Optional custom plain-text no-op marker (in addition to built-in `KIRA_NOOP` / `KIRA_NOOP:`).
+    #[serde(default)]
+    pub noop_marker: Option<String>,
+    /// When true, automatically disables the routine once a non-noop action succeeds (condition-wait one-shot).
+    #[serde(default)]
+    pub one_shot_on_action: bool,
+    /// Optional client idempotency key so retries of `routines.upsert` do not create duplicates.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RoutinePatch {
+    pub name: Option<String>,
+    pub cron_expr: Option<String>,
+    pub timezone: Option<String>,
+    pub priority: Option<String>,
+    pub notify_policy: Option<String>,
+    pub enabled: Option<bool>,
+    pub steps_json: Option<String>,
+    pub max_stored_runs: Option<i64>,
+    pub noop_marker: Option<Option<String>>,
+    pub one_shot_on_action: Option<bool>,
 }
 
 pub fn default_routine_notify_policy() -> String {
@@ -356,6 +379,35 @@ enum DbCommand {
         max_stored_runs: Option<i64>,
         updated_at: i64,
         reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    PatchRoutine {
+        routine_id: String,
+        patch: RoutinePatch,
+        updated_at: i64,
+        reply: oneshot::Sender<Result<Option<RoutineRow>, DbError>>,
+    },
+    FindRoutineByIdempotencyKey {
+        idempotency_key: String,
+        reply: oneshot::Sender<Result<Option<RoutineRow>, DbError>>,
+    },
+    ListRecentOccurrencesAll {
+        routine_id: Option<String>,
+        limit: i64,
+        offset: i64,
+        reply: oneshot::Sender<Result<Vec<ScheduledOccurrenceRow>, DbError>>,
+    },
+    ListRecentEvents {
+        kind_prefix: Option<String>,
+        chat_id: Option<String>,
+        limit: i64,
+        offset: i64,
+        reply: oneshot::Sender<Result<Vec<DaemonEventRecord>, DbError>>,
+    },
+    ListRecentDaemonTurns {
+        chat_id: Option<String>,
+        limit: i64,
+        offset: i64,
+        reply: oneshot::Sender<Result<Vec<DaemonTurnRow>, DbError>>,
     },
     ListRoutines {
         only_enabled: bool,
@@ -763,6 +815,79 @@ impl DaemonDb {
             notify_policy,
             max_stored_runs,
             updated_at,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn patch_routine(
+        &self,
+        routine_id: String,
+        patch: RoutinePatch,
+        updated_at: i64,
+    ) -> Result<Option<RoutineRow>, DbError> {
+        self.call(|reply| DbCommand::PatchRoutine {
+            routine_id,
+            patch,
+            updated_at,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn find_routine_by_idempotency_key(
+        &self,
+        idempotency_key: String,
+    ) -> Result<Option<RoutineRow>, DbError> {
+        self.call(|reply| DbCommand::FindRoutineByIdempotencyKey {
+            idempotency_key,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_recent_occurrences_all(
+        &self,
+        routine_id: Option<String>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ScheduledOccurrenceRow>, DbError> {
+        self.call(|reply| DbCommand::ListRecentOccurrencesAll {
+            routine_id,
+            limit,
+            offset,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_recent_events(
+        &self,
+        kind_prefix: Option<String>,
+        chat_id: Option<String>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<DaemonEventRecord>, DbError> {
+        self.call(|reply| DbCommand::ListRecentEvents {
+            kind_prefix,
+            chat_id,
+            limit,
+            offset,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_recent_daemon_turns(
+        &self,
+        chat_id: Option<String>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<DaemonTurnRow>, DbError> {
+        self.call(|reply| DbCommand::ListRecentDaemonTurns {
+            chat_id,
+            limit,
+            offset,
             reply,
         })
         .await
@@ -1344,6 +1469,9 @@ fn configure_and_migrate(
         "ALTER TABLE routines ADD COLUMN last_output_summary TEXT",
         "ALTER TABLE routines ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'",
         "ALTER TABLE routines ADD COLUMN max_stored_runs INTEGER NOT NULL DEFAULT 50",
+        "ALTER TABLE routines ADD COLUMN noop_marker TEXT",
+        "ALTER TABLE routines ADD COLUMN one_shot_on_action INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE routines ADD COLUMN idempotency_key TEXT",
         "ALTER TABLE scheduled_occurrence ADD COLUMN summary TEXT",
         "ALTER TABLE scheduled_occurrence ADD COLUMN raw_output TEXT",
         "ALTER TABLE chat_sync_events ADD COLUMN usage_json TEXT",
@@ -1593,9 +1721,9 @@ fn handle_command(
                         steps_json, enabled, updated_at, last_run_at, last_status, last_error,
                         notify_policy, run_count, noop_count, action_count, last_noop_at,
                         last_noop_summary, last_action_at, last_action_summary, last_output_summary,
-                        priority, max_stored_runs
+                        priority, max_stored_runs, noop_marker, one_shot_on_action, idempotency_key
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
                      ON CONFLICT(routine_id) DO UPDATE SET
                         space_id = excluded.space_id,
                         origin_chat_id = COALESCE(excluded.origin_chat_id, routines.origin_chat_id),
@@ -1619,7 +1747,10 @@ fn handle_command(
                         last_action_summary = COALESCE(excluded.last_action_summary, routines.last_action_summary),
                         last_output_summary = COALESCE(excluded.last_output_summary, routines.last_output_summary),
                         priority = excluded.priority,
-                        max_stored_runs = excluded.max_stored_runs",
+                        max_stored_runs = excluded.max_stored_runs,
+                        noop_marker = COALESCE(excluded.noop_marker, routines.noop_marker),
+                        one_shot_on_action = excluded.one_shot_on_action,
+                        idempotency_key = COALESCE(excluded.idempotency_key, routines.idempotency_key)",
                     params![
                         routine.routine_id,
                         routine.space_id,
@@ -1645,6 +1776,9 @@ fn handle_command(
                         routine.last_output_summary,
                         priority,
                         max_stored_runs,
+                        routine.noop_marker,
+                        if routine.one_shot_on_action { 1i64 } else { 0i64 },
+                        routine.idempotency_key,
                     ],
                 )
                 .map(|_| ())
@@ -1757,6 +1891,240 @@ fn handle_command(
                 .map_err(DbError::from);
             let _ = reply.send(res);
         }
+        DbCommand::PatchRoutine {
+            routine_id,
+            patch,
+            updated_at,
+            reply,
+        } => {
+            let res = (|| -> Result<Option<RoutineRow>, DbError> {
+                let norm_priority = patch.priority.as_deref().map(normalize_routine_priority);
+                let clamped_runs = patch.max_stored_runs.map(clamp_max_stored_runs);
+                let enabled_int = patch.enabled.map(|b| if b { 1i64 } else { 0i64 });
+                let one_shot_int = patch.one_shot_on_action.map(|b| if b { 1i64 } else { 0i64 });
+                let (update_noop_marker, noop_marker_val) = match patch.noop_marker {
+                    Some(v) => (1i64, v),
+                    None => (0i64, None),
+                };
+                let changed = conn.execute(
+                    "UPDATE routines
+                     SET name = COALESCE(?1, name),
+                         cron_expr = COALESCE(?2, cron_expr),
+                         timezone = COALESCE(?3, timezone),
+                         priority = COALESCE(?4, priority),
+                         notify_policy = COALESCE(?5, notify_policy),
+                         enabled = COALESCE(?6, enabled),
+                         steps_json = COALESCE(?7, steps_json),
+                         max_stored_runs = COALESCE(?8, max_stored_runs),
+                         noop_marker = CASE WHEN ?9 = 1 THEN ?10 ELSE noop_marker END,
+                         one_shot_on_action = COALESCE(?11, one_shot_on_action),
+                         updated_at = ?12
+                     WHERE routine_id = ?13",
+                    params![
+                        patch.name,
+                        patch.cron_expr,
+                        patch.timezone,
+                        norm_priority,
+                        patch.notify_policy,
+                        enabled_int,
+                        patch.steps_json,
+                        clamped_runs,
+                        update_noop_marker,
+                        noop_marker_val,
+                        one_shot_int,
+                        updated_at,
+                        routine_id,
+                    ],
+                )?;
+                if changed == 0 {
+                    return Ok(None);
+                }
+                let row = conn
+                    .query_row(
+                        "SELECT routine_id, space_id, origin_chat_id, name, cron_expr, timezone, missed_policy,
+                                steps_json, enabled, updated_at, last_run_at, last_status, last_error,
+                                notify_policy, run_count, noop_count, action_count, last_noop_at,
+                                last_noop_summary, last_action_at, last_action_summary, last_output_summary,
+                                priority, max_stored_runs, noop_marker, one_shot_on_action, idempotency_key
+                         FROM routines WHERE routine_id = ?1",
+                        params![routine_id],
+                        row_to_routine,
+                    )
+                    .optional()?;
+                Ok(row)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::FindRoutineByIdempotencyKey {
+            idempotency_key,
+            reply,
+        } => {
+            let res = conn
+                .query_row(
+                    "SELECT routine_id, space_id, origin_chat_id, name, cron_expr, timezone, missed_policy,
+                            steps_json, enabled, updated_at, last_run_at, last_status, last_error,
+                            notify_policy, run_count, noop_count, action_count, last_noop_at,
+                            last_noop_summary, last_action_at, last_action_summary, last_output_summary,
+                            priority, max_stored_runs, noop_marker, one_shot_on_action, idempotency_key
+                     FROM routines WHERE idempotency_key = ?1 LIMIT 1",
+                    params![idempotency_key],
+                    row_to_routine,
+                )
+                .optional()
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
+        DbCommand::ListRecentOccurrencesAll {
+            routine_id,
+            limit,
+            offset,
+            reply,
+        } => {
+            let clamped = limit.clamp(1, 200);
+            let off = offset.max(0);
+            let res = (|| -> Result<Vec<ScheduledOccurrenceRow>, DbError> {
+                let mut out = Vec::new();
+                if let Some(rid) = routine_id.filter(|s| !s.trim().is_empty()) {
+                    let mut stmt = conn.prepare(
+                        "SELECT occurrence_id, routine_id, scheduled_for_ms, status, started_at, finished_at, last_error, summary, raw_output
+                         FROM scheduled_occurrence
+                         WHERE routine_id = ?1
+                         ORDER BY scheduled_for_ms DESC, rowid DESC LIMIT ?2 OFFSET ?3",
+                    )?;
+                    let rows = stmt.query_map(params![rid, clamped, off], |r| {
+                        Ok(ScheduledOccurrenceRow {
+                            occurrence_id: r.get(0)?,
+                            routine_id: r.get(1)?,
+                            scheduled_for_ms: r.get(2)?,
+                            status: r.get(3)?,
+                            started_at: r.get(4)?,
+                            finished_at: r.get(5)?,
+                            last_error: r.get(6)?,
+                            summary: r.get(7)?,
+                            raw_output: r.get(8)?,
+                        })
+                    })?;
+                    for r in rows {
+                        out.push(r?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT occurrence_id, routine_id, scheduled_for_ms, status, started_at, finished_at, last_error, summary, raw_output
+                         FROM scheduled_occurrence
+                         ORDER BY scheduled_for_ms DESC, rowid DESC LIMIT ?1 OFFSET ?2",
+                    )?;
+                    let rows = stmt.query_map(params![clamped, off], |r| {
+                        Ok(ScheduledOccurrenceRow {
+                            occurrence_id: r.get(0)?,
+                            routine_id: r.get(1)?,
+                            scheduled_for_ms: r.get(2)?,
+                            status: r.get(3)?,
+                            started_at: r.get(4)?,
+                            finished_at: r.get(5)?,
+                            last_error: r.get(6)?,
+                            summary: r.get(7)?,
+                            raw_output: r.get(8)?,
+                        })
+                    })?;
+                    for r in rows {
+                        out.push(r?);
+                    }
+                }
+                Ok(out)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::ListRecentEvents {
+            kind_prefix,
+            chat_id,
+            limit,
+            offset,
+            reply,
+        } => {
+            let clamped = limit.clamp(1, 500);
+            let off = offset.max(0);
+            let res = (|| -> Result<Vec<DaemonEventRecord>, DbError> {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, kind, run_id, chat_id, payload_json, created_at
+                     FROM daemon_event_log
+                     WHERE (?1 IS NULL OR kind LIKE ?1)
+                       AND (?2 IS NULL OR chat_id = ?2)
+                     ORDER BY seq DESC LIMIT ?3 OFFSET ?4",
+                )?;
+                let prefix_like = kind_prefix
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|p| format!("{p}%"));
+                let chat_filter = chat_id.filter(|s| !s.trim().is_empty());
+                let rows = stmt.query_map(params![prefix_like, chat_filter, clamped, off], |r| {
+                    Ok(DaemonEventRecord {
+                        seq: r.get(0)?,
+                        kind: r.get(1)?,
+                        run_id: r.get(2)?,
+                        chat_id: r.get(3)?,
+                        payload_json: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::ListRecentDaemonTurns {
+            chat_id,
+            limit,
+            offset,
+            reply,
+        } => {
+            let clamped = limit.clamp(1, 100);
+            let off = offset.max(0);
+            let res = (|| -> Result<Vec<DaemonTurnRow>, DbError> {
+                let mut stmt = conn.prepare(
+                    "SELECT turn_id, space_id, chat_id, trigger_msg_id, assistant_msg_id, status,
+                            model_id, dialect, started_at, finished_at, reply_text, thinking_text,
+                            tool_events_json, error_text, ephemeral, notify_policy, notify_threshold_secs,
+                            usage_json, steps, paused_reason, can_continue
+                     FROM daemon_turns
+                     WHERE (?1 IS NULL OR chat_id = ?1)
+                     ORDER BY started_at DESC LIMIT ?2 OFFSET ?3",
+                )?;
+                let chat_filter = chat_id.filter(|s| !s.trim().is_empty());
+                let rows = stmt.query_map(params![chat_filter, clamped, off], |r| {
+                    Ok(DaemonTurnRow {
+                        turn_id: r.get(0)?,
+                        space_id: r.get(1)?,
+                        chat_id: r.get(2)?,
+                        trigger_msg_id: r.get(3)?,
+                        assistant_msg_id: r.get(4)?,
+                        status: r.get(5)?,
+                        model_id: r.get(6)?,
+                        dialect: r.get(7)?,
+                        started_at: r.get(8)?,
+                        finished_at: r.get(9)?,
+                        reply_text: r.get(10)?,
+                        thinking_text: r.get(11)?,
+                        tool_events_json: r.get(12)?,
+                        error_text: r.get(13)?,
+                        ephemeral: r.get::<_, i64>(14)? != 0,
+                        notify_policy: r.get(15)?,
+                        notify_threshold_secs: r.get(16)?,
+                        usage_json: r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "{}".to_string()),
+                        steps: r.get::<_, Option<i64>>(18)?.unwrap_or(1),
+                        paused_reason: r.get(19)?,
+                        can_continue: r.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0,
+                    })
+                })?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            })();
+            let _ = reply.send(res);
+        }
         DbCommand::ListRoutines {
             only_enabled,
             reply,
@@ -1767,54 +2135,18 @@ fn handle_command(
                             steps_json, enabled, updated_at, last_run_at, last_status, last_error,
                             notify_policy, run_count, noop_count, action_count, last_noop_at,
                             last_noop_summary, last_action_at, last_action_summary, last_output_summary,
-                            priority, max_stored_runs
+                            priority, max_stored_runs, noop_marker, one_shot_on_action, idempotency_key
                      FROM routines WHERE enabled = 1 ORDER BY updated_at DESC"
                 } else {
                     "SELECT routine_id, space_id, origin_chat_id, name, cron_expr, timezone, missed_policy,
                             steps_json, enabled, updated_at, last_run_at, last_status, last_error,
                             notify_policy, run_count, noop_count, action_count, last_noop_at,
                             last_noop_summary, last_action_at, last_action_summary, last_output_summary,
-                            priority, max_stored_runs
+                            priority, max_stored_runs, noop_marker, one_shot_on_action, idempotency_key
                      FROM routines ORDER BY updated_at DESC"
                 };
                 let mut stmt = conn.prepare(sql)?;
-                let rows = stmt.query_map([], |r| {
-                    Ok(RoutineRow {
-                        routine_id: r.get(0)?,
-                        space_id: r.get(1)?,
-                        origin_chat_id: r.get(2)?,
-                        name: r.get(3)?,
-                        cron_expr: r.get(4)?,
-                        timezone: r.get(5)?,
-                        missed_policy: r.get(6)?,
-                        steps_json: r.get(7)?,
-                        enabled: r.get::<_, i64>(8)? != 0,
-                        updated_at: r.get(9)?,
-                        last_run_at: r.get(10)?,
-                        last_status: r.get(11)?,
-                        last_error: r.get(12)?,
-                        notify_policy: r
-                            .get::<_, Option<String>>(13)?
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(default_routine_notify_policy),
-                        run_count: r.get::<_, Option<i64>>(14)?.unwrap_or(0),
-                        noop_count: r.get::<_, Option<i64>>(15)?.unwrap_or(0),
-                        action_count: r.get::<_, Option<i64>>(16)?.unwrap_or(0),
-                        last_noop_at: r.get(17)?,
-                        last_noop_summary: r.get(18)?,
-                        last_action_at: r.get(19)?,
-                        last_action_summary: r.get(20)?,
-                        last_output_summary: r.get(21)?,
-                        priority: r
-                            .get::<_, Option<String>>(22)?
-                            .map(|s| normalize_routine_priority(&s).to_string())
-                            .unwrap_or_else(default_routine_priority),
-                        max_stored_runs: clamp_max_stored_runs(
-                            r.get::<_, Option<i64>>(23)?
-                                .unwrap_or_else(default_max_stored_runs),
-                        ),
-                    })
-                })?;
+                let rows = stmt.query_map([], row_to_routine)?;
                 let mut out = Vec::new();
                 for r in rows {
                     out.push(r?);
@@ -2759,6 +3091,47 @@ fn insert_event_internal(
     };
     let _ = event_tx.send(rec.clone());
     Ok(rec)
+}
+
+fn row_to_routine(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRow> {
+    Ok(RoutineRow {
+        routine_id: r.get(0)?,
+        space_id: r.get(1)?,
+        origin_chat_id: r.get(2)?,
+        name: r.get(3)?,
+        cron_expr: r.get(4)?,
+        timezone: r.get(5)?,
+        missed_policy: r.get(6)?,
+        steps_json: r.get(7)?,
+        enabled: r.get::<_, i64>(8)? != 0,
+        updated_at: r.get(9)?,
+        last_run_at: r.get(10)?,
+        last_status: r.get(11)?,
+        last_error: r.get(12)?,
+        notify_policy: r
+            .get::<_, Option<String>>(13)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(default_routine_notify_policy),
+        run_count: r.get::<_, Option<i64>>(14)?.unwrap_or(0),
+        noop_count: r.get::<_, Option<i64>>(15)?.unwrap_or(0),
+        action_count: r.get::<_, Option<i64>>(16)?.unwrap_or(0),
+        last_noop_at: r.get(17)?,
+        last_noop_summary: r.get(18)?,
+        last_action_at: r.get(19)?,
+        last_action_summary: r.get(20)?,
+        last_output_summary: r.get(21)?,
+        priority: r
+            .get::<_, Option<String>>(22)?
+            .map(|s| normalize_routine_priority(&s).to_string())
+            .unwrap_or_else(default_routine_priority),
+        max_stored_runs: clamp_max_stored_runs(
+            r.get::<_, Option<i64>>(23)?
+                .unwrap_or_else(default_max_stored_runs),
+        ),
+        noop_marker: r.get::<_, Option<String>>(24)?.filter(|s| !s.trim().is_empty()),
+        one_shot_on_action: r.get::<_, Option<i64>>(25)?.unwrap_or(0) != 0,
+        idempotency_key: r.get::<_, Option<String>>(26)?.filter(|s| !s.trim().is_empty()),
+    })
 }
 
 fn row_to_vault_grant(r: &rusqlite::Row<'_>) -> rusqlite::Result<VaultGrantRow> {

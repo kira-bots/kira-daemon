@@ -74,12 +74,13 @@ impl AppState {
         );
         let browser_arc: Arc<dyn DaemonBrowserHandler> =
             browser_handler.unwrap_or_else(|| Arc::new(NoopBrowserHandler));
-        let turn_runner = crate::turn_runner::TurnRunner::new(
+        let turn_runner = crate::turn_runner::TurnRunner::new_with_data_dir(
             db.clone(),
             vault.clone(),
             mcp.clone(),
             scheduler.clone(),
             browser_arc.clone(),
+            config.data_dir.clone(),
         );
         Arc::new(Self {
             config,
@@ -106,9 +107,14 @@ impl AppState {
             "routines.validate".to_string(),
             "routines.noop_gating".to_string(),
             "routines.control".to_string(),
+            "routines.patch".to_string(),
             "schedules.priority".to_string(),
             "schedules.history_paged".to_string(),
             "turns.long_horizon".to_string(),
+            "turn.hitl_resume".to_string(),
+            "browser.extended".to_string(),
+            "scripts.patch".to_string(),
+            "diagnostics.export".to_string(),
             "mcp.stdio".to_string(),
             "mcp.http".to_string(),
             "vault.xchacha20".to_string(),
@@ -692,6 +698,7 @@ async fn dispatch_rpc(
                 .await
                 .unwrap_or_default()
                 .len();
+            let running_turns = state.turn_runner.active_turn_summaries().await;
             let workspace_root = default_workspace_root();
             Ok(json!({
                 "host": info,
@@ -702,140 +709,32 @@ async fn dispatch_rpc(
                 "enabledRoutinesCount": enabled_routines,
                 "mcpServersCount": mcp_servers.len(),
                 "pendingApprovalsCount": pending_approvals,
+                "runningTurns": running_turns,
+                "activeTurnsCount": running_turns.len(),
+                "noopGating": {
+                    "plainTextMarkers": ["KIRA_NOOP", "KIRA_NOOP:"],
+                    "customMarkerSupported": true,
+                    "jsonFields": ["noop", "action_taken", "notify", "status"],
+                    "oneShotOnActionSupported": true,
+                    "defaultRecurringScriptPolicy": "action_or_error"
+                },
+                "autonomy": {
+                    "browserAutonomyModes": ["full", "ask", "readonly"],
+                    "turnRunnerCanAutoApproveFull": true,
+                    "hitlAutoResume": true
+                },
+                "browserCapabilities": state.browser_handler.capabilities(),
             }))
         }
-        "fs.list" => {
-            let requested = params.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            let max_entries = params
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(80)
-                .clamp(1, 200) as usize;
-            let resolved = resolve_workspace_path(requested)?;
-            if is_sensitive_daemon_file(&resolved, &state.config.data_dir) {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "forbidden_path",
-                    "listing private keys, vault material, or daemon state directories is blocked".into(),
-                ));
-            }
-            let mut rd = tokio::fs::read_dir(&resolved).await.map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "fs_error",
-                    format!("cannot read directory '{}': {e}", resolved.display()),
-                )
-            })?;
-            let mut entries = Vec::new();
-            let mut truncated = false;
-            while let Ok(Some(entry)) = rd.next_entry().await {
-                if entries.len() >= max_entries {
-                    truncated = true;
-                    break;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                let meta = entry.metadata().await.ok();
-                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                entries.push(json!({
-                    "name": name,
-                    "isDir": is_dir,
-                    "size": size,
-                }));
-            }
-            entries.sort_by(|a, b| {
-                let ad = a["isDir"].as_bool().unwrap_or(false);
-                let bd = b["isDir"].as_bool().unwrap_or(false);
-                bd.cmp(&ad).then_with(|| {
-                    a["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(b["name"].as_str().unwrap_or(""))
-                })
-            });
+        "turns.active" => {
+            let running_turns = state.turn_runner.active_turn_summaries().await;
             Ok(json!({
-                "path": resolved.to_string_lossy(),
-                "entries": entries,
-                "truncated": truncated,
+                "runningTurns": running_turns,
+                "count": running_turns.len(),
             }))
         }
-        "fs.read" => {
-            let requested = required_str(&params, "path", "path")?;
-            let max_bytes = params
-                .get("max_bytes")
-                .or_else(|| params.get("maxBytes"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(32_768)
-                .clamp(256, 131_072) as usize;
-            let resolved = resolve_workspace_path(requested)?;
-            if is_sensitive_daemon_file(&resolved, &state.config.data_dir) {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "forbidden_path",
-                    "reading private keys, vault material, or daemon state files is blocked".into(),
-                ));
-            }
-            let meta = tokio::fs::metadata(&resolved).await.map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "fs_error",
-                    format!("cannot stat '{}': {e}", resolved.display()),
-                )
-            })?;
-            if !meta.is_file() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "not_a_regular_file",
-                    format!("'{}' is not a regular file", resolved.display()),
-                ));
-            }
-            let file = tokio::fs::File::open(&resolved).await.map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "fs_error",
-                    format!("cannot open '{}': {e}", resolved.display()),
-                )
-            })?;
-            let fd_meta = file.metadata().await.map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "fs_error",
-                    format!("cannot stat opened file '{}': {e}", resolved.display()),
-                )
-            })?;
-            if !fd_meta.is_file() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "not_a_regular_file",
-                    format!("'{}' is not a regular file", resolved.display()),
-                ));
-            }
-            let cap_hint = (max_bytes + 1)
-                .min(usize::try_from(fd_meta.len().saturating_add(1)).unwrap_or(max_bytes + 1));
-            let mut raw = Vec::with_capacity(cap_hint);
-            {
-                use tokio::io::AsyncReadExt;
-                file.take((max_bytes + 1) as u64)
-                    .read_to_end(&mut raw)
-                    .await
-                    .map_err(|e| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            "fs_error",
-                            format!("cannot read '{}': {e}", resolved.display()),
-                        )
-                    })?;
-            }
-            let truncated = raw.len() > max_bytes;
-            let slice = &raw[..raw.len().min(max_bytes)];
-            let content = String::from_utf8_lossy(slice).to_string();
-            Ok(json!({
-                "path": resolved.to_string_lossy(),
-                "bytes": fd_meta.len(),
-                "truncated": truncated,
-                "content": content,
-            }))
-        }
+        "fs.list" => handle_fs_list(&state.config.data_dir, &params).await,
+        "fs.read" => handle_fs_read(&state.config.data_dir, &params).await,
         "workspace.exec" => {
             let command = required_str(&params, "command", "command")?;
             if command.trim().is_empty() || command.len() > 4_096 {
@@ -902,121 +801,11 @@ async fn dispatch_rpc(
         }
 
         // --- Reusable Parameterized Daemon Scripts (`kira_script_*` remote backend) ---
-        "scripts.list" => {
-            let scripts = load_daemon_scripts(&state.db).await?;
-            let list: Vec<Value> = scripts
-                .values()
-                .map(|s| {
-                    json!({
-                        "scriptId": s.script_id,
-                        "name": s.name,
-                        "description": s.description,
-                        "runtime": s.runtime,
-                        "source": s.source,
-                        "defaultArgs": s.default_args,
-                        "defaultCron": s.default_cron,
-                        "defaultNotifyPolicy": s.default_notify_policy,
-                        "runCount": s.run_count,
-                        "lastRunAt": s.last_run_at,
-                        "lastStatus": s.last_status,
-                        "updatedAt": s.updated_at,
-                    })
-                })
-                .collect();
-            Ok(json!({ "scripts": list }))
-        }
-        "scripts.save" => {
-            let script_id = validate_sync_segment(
-                required_str(&params, "script_id", "scriptId")?,
-                "script_id",
-            )?;
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(&script_id)
-                .trim()
-                .to_string();
-            let description = params
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let runtime = params
-                .get("runtime")
-                .and_then(Value::as_str)
-                .unwrap_or("sh")
-                .trim()
-                .to_ascii_lowercase();
-            if !matches!(runtime.as_str(), "sh" | "bash" | "python3" | "node") {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid_runtime",
-                    "runtime must be one of: sh, bash, python3, node".into(),
-                ));
-            }
-            let source = required_str(&params, "source", "source")?.to_string();
-            if source.len() > 64 * 1024 {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "script_too_large",
-                    "script source exceeds 64 KiB limit".into(),
-                ));
-            }
-            let default_args = params
-                .get("default_args")
-                .or_else(|| params.get("defaultArgs"))
-                .cloned();
-            let default_cron = params
-                .get("default_cron")
-                .or_else(|| params.get("defaultCron"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let default_notify_policy = params
-                .get("default_notify_policy")
-                .or_else(|| params.get("defaultNotifyPolicy"))
-                .or_else(|| params.get("notify_on"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| matches!(*s, "action_or_error" | "every_run" | "errors_only"))
-                .map(ToString::to_string);
-            let _guard = daemon_scripts_lock().lock().await;
-            let mut scripts = load_daemon_scripts(&state.db).await?;
-            let prev = scripts.get(&script_id).cloned();
-            let now = now_unix_millis();
-            scripts.insert(
-                script_id.clone(),
-                DaemonScriptRecord {
-                    script_id: script_id.clone(),
-                    name,
-                    description,
-                    runtime,
-                    source,
-                    default_args: default_args.or_else(|| prev.as_ref().and_then(|p| p.default_args.clone())),
-                    default_cron: default_cron.or_else(|| prev.as_ref().and_then(|p| p.default_cron.clone())),
-                    default_notify_policy: default_notify_policy
-                        .or_else(|| prev.as_ref().and_then(|p| p.default_notify_policy.clone())),
-                    run_count: prev.as_ref().map(|p| p.run_count).unwrap_or(0),
-                    last_run_at: prev.as_ref().and_then(|p| p.last_run_at),
-                    last_status: prev.as_ref().and_then(|p| p.last_status.clone()),
-                    updated_at: now,
-                },
-            );
-            save_daemon_scripts(&state.db, &scripts).await?;
-            Ok(json!({ "scriptId": script_id, "saved": true }))
-        }
-        "scripts.delete" => {
-            let script_id = validate_sync_segment(
-                required_str(&params, "script_id", "scriptId")?,
-                "script_id",
-            )?;
-            let _guard = daemon_scripts_lock().lock().await;
-            let mut scripts = load_daemon_scripts(&state.db).await?;
-            let deleted = scripts.remove(&script_id).is_some();
-            save_daemon_scripts(&state.db, &scripts).await?;
-            Ok(json!({ "deleted": deleted }))
-        }
+        "scripts.list" => handle_scripts_list(&state.db, &params).await,
+        "scripts.inspect" | "scripts.get" => handle_scripts_inspect(&state.db, &params).await,
+        "scripts.save" => handle_scripts_save(&state.db, &params).await,
+        "scripts.patch" => handle_scripts_patch(&state.db, &params).await,
+        "scripts.delete" => handle_scripts_delete(&state.db, &params).await,
         "scripts.run" => {
             let script_id = validate_sync_segment(
                 required_str(&params, "script_id", "scriptId")?,
@@ -1034,6 +823,11 @@ async fn dispatch_rpc(
                 .unwrap_or(30)
                 .clamp(1, 120);
             run_saved_script_on_db(&state.db, &script_id, &args, timeout_secs).await
+        }
+        "threads.inspect" => handle_threads_inspect(&state.db, &params).await,
+        "logs.read" => handle_logs_read(&state.db, &params).await,
+        "diagnostics.export" | "debug.trace_export" => {
+            handle_diagnostics_export(&state.db, &params).await
         }
 
         // --- Hosted MCP Management & Dispatch ---
@@ -1198,125 +992,8 @@ async fn dispatch_rpc(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             Ok(json!({ "routines": rows }))
         }
-        "routines.upsert" => {
-            let routine_id = required_str(&params, "routine_id", "routineId")?.to_string();
-            let space_id = params
-                .get("space_id")
-                .or_else(|| params.get("spaceId"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("default")
-                .to_string();
-            let origin_chat_id = params
-                .get("origin_chat_id")
-                .or_else(|| params.get("originChatId"))
-                .or_else(|| params.get("chat_id"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let name = required_str(&params, "name", "name")?.to_string();
-            let cron_expr = required_str(&params, "cron_expr", "cronExpr")?.to_string();
-            let timezone = params
-                .get("timezone")
-                .and_then(|v| v.as_str())
-                .unwrap_or("UTC")
-                .to_string();
-            let missed_policy = params
-                .get("missed_policy")
-                .or_else(|| params.get("missedPolicy"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("coalesce_latest")
-                .to_string();
-            let steps_json = params
-                .get("steps")
-                .map(|v| v.to_string())
-                .or_else(|| {
-                    params
-                        .get("steps_json")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string)
-                })
-                .unwrap_or_else(|| "[]".to_string());
-            let enabled = params
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let parsed_steps = crate::scheduler::validate_routine_definition(
-                &cron_expr,
-                &timezone,
-                &missed_policy,
-                &steps_json,
-            )
-            .map_err(|e| (StatusCode::BAD_REQUEST, "invalid_routine", e.to_string()))?;
-            let is_recurring_script = !cron_expr.trim().starts_with("once:")
-                && parsed_steps.iter().any(|s| s.kind == "script");
-            let raw_notify_policy = params
-                .get("notify_policy")
-                .or_else(|| params.get("notifyPolicy"))
-                .or_else(|| params.get("notify_on"))
-                .or_else(|| params.get("notifyOn"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase());
-            let notify_policy = match raw_notify_policy.as_deref() {
-                Some("action_or_error") | Some("action_only") => "action_or_error".to_string(),
-                Some("errors_only") => "errors_only".to_string(),
-                Some("every_run") => "every_run".to_string(),
-                _ if is_recurring_script => "action_or_error".to_string(),
-                _ => "every_run".to_string(),
-            };
-            let priority = params
-                .get("priority")
-                .or_else(|| params.get("notification_priority"))
-                .or_else(|| params.get("notificationPriority"))
-                .and_then(Value::as_str)
-                .map(crate::db::normalize_routine_priority)
-                .unwrap_or("medium")
-                .to_string();
-            let max_stored_runs = params
-                .get("max_stored_runs")
-                .or_else(|| params.get("maxStoredRuns"))
-                .and_then(Value::as_i64)
-                .map(crate::db::clamp_max_stored_runs)
-                .unwrap_or_else(crate::db::default_max_stored_runs);
-            state
-                .db
-                .upsert_routine(RoutineRow {
-                    routine_id: routine_id.clone(),
-                    space_id,
-                    origin_chat_id: origin_chat_id.clone(),
-                    name,
-                    cron_expr,
-                    timezone,
-                    missed_policy,
-                    steps_json,
-                    enabled,
-                    updated_at: now_unix_millis(),
-                    last_run_at: None,
-                    last_status: None,
-                    last_error: None,
-                    notify_policy: notify_policy.clone(),
-                    run_count: 0,
-                    noop_count: 0,
-                    action_count: 0,
-                    last_noop_at: None,
-                    last_noop_summary: None,
-                    last_action_at: None,
-                    last_action_summary: None,
-                    last_output_summary: None,
-                    priority: priority.clone(),
-                    max_stored_runs,
-                })
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-            Ok(json!({
-                "routineId": routine_id,
-                "originChatId": origin_chat_id,
-                "notifyPolicy": notify_policy,
-                "priority": priority,
-                "maxStoredRuns": max_stored_runs,
-                "saved": true
-            }))
-        }
+        "routines.upsert" => handle_routines_upsert(&state.db, &params).await,
+        "routines.update" => handle_routines_update(&state.db, &params).await,
         "routines.set_enabled" => {
             let routine_id = required_str(&params, "routine_id", "routineId")?;
             let enabled = params
@@ -1539,6 +1216,35 @@ async fn dispatch_rpc(
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             Ok(json!({ "effects": rows }))
+        }
+        "effects.decide" | "approvals.decide" => {
+            let effect_id = required_str(&params, "effect_id", "effectId")?.to_string();
+            let approved = params
+                .get("approved")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    params
+                        .get("decision")
+                        .and_then(Value::as_str)
+                        .map(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "approve" | "approved"))
+                })
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "approved boolean or decision ('approve'|'deny') is required".into(),
+                    )
+                })?;
+            let decision_by = params
+                .get("decision_by")
+                .or_else(|| params.get("decisionBy"))
+                .and_then(Value::as_str)
+                .unwrap_or("paired_rpc")
+                .to_string();
+            let settled = settle_effect_decision(state, &effect_id, approved, decision_by, "rpc_auth".into())
+                .await
+                .map_err(|(code, msg)| (code, "approval_error", msg))?;
+            Ok(json!({ "effect": settled }))
         }
         // --- Zero-knowledge E2EE multi-device sync hub (opaque ciphertext batches) ---
         "sync.list_peers" => {
@@ -2227,6 +1933,1337 @@ pub(crate) async fn wait_child_bounded(
     }
 }
 
+pub(crate) fn redact_forensic_text(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for marker in [
+        "Bearer ",
+        "bearer ",
+        "x-api-key",
+        "authorization",
+        "auth_token=",
+        "ct0=",
+        "sk-",
+        "AIza",
+        "ghp_",
+        "gho_",
+        "xoxb-",
+        "xoxp-",
+    ] {
+        if let Some(idx) = out.find(marker) {
+            let prefix = &out[..idx + marker.len()];
+            let rest = &out[idx + marker.len()..];
+            let token_len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | ',' | '}'))
+                .unwrap_or(rest.len());
+            if token_len >= 6 {
+                out = format!("{prefix}[REDACTED]{}", &rest[token_len..]);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) async fn handle_fs_list(
+    data_dir: &std::path::Path,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let requested = params.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+    let max_entries = params
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(80)
+        .clamp(1, 200) as usize;
+    let resolved = resolve_workspace_path(requested)?;
+    if is_sensitive_daemon_file(&resolved, data_dir) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "forbidden_path",
+            "listing private keys, vault material, or daemon state directories is blocked".into(),
+        ));
+    }
+    let mut rd = tokio::fs::read_dir(&resolved).await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fs_error",
+            format!("cannot read directory '{}': {e}", resolved.display()),
+        )
+    })?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        if entries.len() >= max_entries {
+            truncated = true;
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = entry.metadata().await.ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        entries.push(json!({
+            "name": name,
+            "isDir": is_dir,
+            "size": size,
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let ad = a["isDir"].as_bool().unwrap_or(false);
+        let bd = b["isDir"].as_bool().unwrap_or(false);
+        bd.cmp(&ad).then_with(|| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        })
+    });
+    Ok(json!({
+        "path": resolved.to_string_lossy(),
+        "entries": entries,
+        "truncated": truncated,
+    }))
+}
+
+pub(crate) async fn handle_fs_read(
+    data_dir: &std::path::Path,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let requested = required_str(params, "path", "path")?;
+    let max_bytes = params
+        .get("max_bytes")
+        .or_else(|| params.get("maxBytes"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(32_768)
+        .clamp(256, 131_072) as usize;
+    let resolved = resolve_workspace_path(requested)?;
+    if is_sensitive_daemon_file(&resolved, data_dir) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "forbidden_path",
+            "reading private keys, vault material, or daemon state files is blocked".into(),
+        ));
+    }
+    let meta = tokio::fs::metadata(&resolved).await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fs_error",
+            format!("cannot stat '{}': {e}", resolved.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "not_a_regular_file",
+            format!("'{}' is not a regular file", resolved.display()),
+        ));
+    }
+    let file = tokio::fs::File::open(&resolved).await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fs_error",
+            format!("cannot open '{}': {e}", resolved.display()),
+        )
+    })?;
+    let fd_meta = file.metadata().await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fs_error",
+            format!("cannot stat opened file '{}': {e}", resolved.display()),
+        )
+    })?;
+    if !fd_meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "not_a_regular_file",
+            format!("'{}' is not a regular file", resolved.display()),
+        ));
+    }
+    let cap_hint = (max_bytes + 1)
+        .min(usize::try_from(fd_meta.len().saturating_add(1)).unwrap_or(max_bytes + 1));
+    let mut raw = Vec::with_capacity(cap_hint);
+    {
+        use tokio::io::AsyncReadExt;
+        file.take((max_bytes + 1) as u64)
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "fs_error",
+                    format!("cannot read '{}': {e}", resolved.display()),
+                )
+            })?;
+    }
+    let truncated = raw.len() > max_bytes;
+    let slice = &raw[..raw.len().min(max_bytes)];
+    let content = String::from_utf8_lossy(slice).to_string();
+    Ok(json!({
+        "path": resolved.to_string_lossy(),
+        "bytes": fd_meta.len(),
+        "truncated": truncated,
+        "content": content,
+    }))
+}
+
+fn sha256_hex_str(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+pub(crate) async fn handle_scripts_list(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let scripts = load_daemon_scripts(db).await?;
+    let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 200) as usize;
+    let include_source = params
+        .get("include_source")
+        .or_else(|| params.get("includeSource"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let query = params
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let filtered: Vec<&DaemonScriptRecord> = scripts
+        .values()
+        .filter(|s| match &query {
+            Some(q) => {
+                s.script_id.to_ascii_lowercase().contains(q)
+                    || s.name.to_ascii_lowercase().contains(q)
+                    || s.description.to_ascii_lowercase().contains(q)
+            }
+            None => true,
+        })
+        .collect();
+    let total = filtered.len();
+    let page: Vec<Value> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|s| {
+            let mut obj = json!({
+                "scriptId": s.script_id,
+                "name": s.name,
+                "description": s.description,
+                "runtime": s.runtime,
+                "sourceLen": s.source.len(),
+                "sourceLines": s.source.lines().count(),
+                "sha256": sha256_hex_str(&s.source),
+                "defaultArgs": s.default_args,
+                "defaultCron": s.default_cron,
+                "defaultNotifyPolicy": s.default_notify_policy,
+                "runCount": s.run_count,
+                "lastRunAt": s.last_run_at,
+                "lastStatus": s.last_status,
+                "updatedAt": s.updated_at,
+            });
+            if include_source {
+                obj["source"] = json!(s.source);
+            }
+            obj
+        })
+        .collect();
+    let has_more = offset.saturating_add(page.len()) < total;
+    Ok(json!({
+        "scripts": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "hasMore": has_more,
+        "nextOffset": if has_more { Some(offset + page.len()) } else { None::<usize> },
+    }))
+}
+
+pub(crate) async fn handle_scripts_inspect(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let script_id = validate_sync_segment(
+        required_str(params, "script_id", "scriptId")?,
+        "script_id",
+    )?;
+    let part = params
+        .get("part")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    let offset = params
+        .get("offset")
+        .or_else(|| params.get("offset_line"))
+        .or_else(|| params.get("offsetLine"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let limit = params
+        .get("limit")
+        .or_else(|| params.get("limit_lines"))
+        .or_else(|| params.get("limitLines"))
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1, 2_000) as usize);
+    let max_chars = params
+        .get("max_chars")
+        .or_else(|| params.get("maxChars"))
+        .and_then(Value::as_u64)
+        .unwrap_or(12_000)
+        .clamp(200, 64_000) as usize;
+
+    let scripts = load_daemon_scripts(db).await?;
+    let s = scripts.get(&script_id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "script_not_found",
+            format!("saved script '{script_id}' not found on daemon"),
+        )
+    })?;
+    let total_chars = s.source.chars().count();
+    let total_lines = s.source.lines().count();
+    let sha256 = sha256_hex_str(&s.source);
+
+    if part == "meta" {
+        return Ok(json!({
+            "scriptId": s.script_id,
+            "name": s.name,
+            "description": s.description,
+            "runtime": s.runtime,
+            "totalChars": total_chars,
+            "totalLines": total_lines,
+            "sha256": sha256,
+            "defaultArgs": s.default_args,
+            "defaultCron": s.default_cron,
+            "defaultNotifyPolicy": s.default_notify_policy,
+            "runCount": s.run_count,
+            "lastRunAt": s.last_run_at,
+            "lastStatus": s.last_status,
+            "updatedAt": s.updated_at,
+        }));
+    }
+
+    let (source_slice, has_more, next_offset) = if let Some(line_limit) = limit {
+        let all_lines: Vec<&str> = s.source.lines().collect();
+        let start = offset.min(all_lines.len());
+        let end = start.saturating_add(line_limit).min(all_lines.len());
+        let joined = all_lines[start..end].join("\n");
+        let clipped: String = joined.chars().take(max_chars).collect();
+        let more = end < all_lines.len() || clipped.len() < joined.len();
+        (clipped, more, if more { Some(end) } else { None })
+    } else {
+        let chars: Vec<char> = s.source.chars().collect();
+        let start = offset.min(chars.len());
+        let end = start.saturating_add(max_chars).min(chars.len());
+        let slice: String = chars[start..end].iter().collect();
+        let more = end < chars.len();
+        (slice, more, if more { Some(end) } else { None })
+    };
+
+    Ok(json!({
+        "scriptId": s.script_id,
+        "name": s.name,
+        "description": s.description,
+        "runtime": s.runtime,
+        "source": source_slice,
+        "offset": offset,
+        "totalChars": total_chars,
+        "totalLines": total_lines,
+        "hasMore": has_more,
+        "nextOffset": next_offset,
+        "sha256": sha256,
+        "defaultArgs": s.default_args,
+        "defaultCron": s.default_cron,
+        "defaultNotifyPolicy": s.default_notify_policy,
+        "runCount": s.run_count,
+        "lastRunAt": s.last_run_at,
+        "lastStatus": s.last_status,
+        "updatedAt": s.updated_at,
+    }))
+}
+
+pub(crate) async fn handle_scripts_save(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let script_id = validate_sync_segment(
+        required_str(params, "script_id", "scriptId")?,
+        "script_id",
+    )?;
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&script_id)
+        .trim()
+        .to_string();
+    let description = params
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let runtime = params
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("sh")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(runtime.as_str(), "sh" | "bash" | "python3" | "node") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_runtime",
+            "runtime must be one of: sh, bash, python3, node".into(),
+        ));
+    }
+    let source = required_str(params, "source", "source")?.to_string();
+    if source.len() > 64 * 1024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "script_too_large",
+            "script source exceeds 64 KiB limit".into(),
+        ));
+    }
+    let default_args = params
+        .get("default_args")
+        .or_else(|| params.get("defaultArgs"))
+        .cloned();
+    let default_cron = params
+        .get("default_cron")
+        .or_else(|| params.get("defaultCron"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let default_notify_policy = params
+        .get("default_notify_policy")
+        .or_else(|| params.get("defaultNotifyPolicy"))
+        .or_else(|| params.get("notify_on"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "action_or_error" | "every_run" | "errors_only"))
+        .map(ToString::to_string);
+    let _guard = daemon_scripts_lock().lock().await;
+    let mut scripts = load_daemon_scripts(db).await?;
+    let prev = scripts.get(&script_id).cloned();
+    let now = now_unix_millis();
+    let new_sha = sha256_hex_str(&source);
+    scripts.insert(
+        script_id.clone(),
+        DaemonScriptRecord {
+            script_id: script_id.clone(),
+            name,
+            description,
+            runtime,
+            source,
+            default_args: default_args.or_else(|| prev.as_ref().and_then(|p| p.default_args.clone())),
+            default_cron: default_cron.or_else(|| prev.as_ref().and_then(|p| p.default_cron.clone())),
+            default_notify_policy: default_notify_policy
+                .or_else(|| prev.as_ref().and_then(|p| p.default_notify_policy.clone())),
+            run_count: prev.as_ref().map(|p| p.run_count).unwrap_or(0),
+            last_run_at: prev.as_ref().and_then(|p| p.last_run_at),
+            last_status: prev.as_ref().and_then(|p| p.last_status.clone()),
+            updated_at: now,
+        },
+    );
+    save_daemon_scripts(db, &scripts).await?;
+    Ok(json!({ "scriptId": script_id, "saved": true, "sha256": new_sha }))
+}
+
+pub(crate) async fn handle_scripts_patch(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let script_id = validate_sync_segment(
+        required_str(params, "script_id", "scriptId")?,
+        "script_id",
+    )?;
+    let if_match = params
+        .get("if_match_sha256")
+        .or_else(|| params.get("ifMatchSha256"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dry_run = params
+        .get("dry_run")
+        .or_else(|| params.get("dryRun"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let replace_all = params
+        .get("replace_all")
+        .or_else(|| params.get("replaceAll"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut edits: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = params.get("edits").and_then(Value::as_array) {
+        for item in arr {
+            let old_s = item
+                .get("old_text")
+                .or_else(|| item.get("oldText"))
+                .or_else(|| item.get("search"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    (StatusCode::BAD_REQUEST, "invalid_request", "each edit requires old_text".into())
+                })?;
+            let new_s = item
+                .get("new_text")
+                .or_else(|| item.get("newText"))
+                .or_else(|| item.get("replace"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            edits.push((old_s.to_string(), new_s.to_string()));
+        }
+    } else {
+        let old_s = params
+            .get("old_text")
+            .or_else(|| params.get("oldText"))
+            .or_else(|| params.get("search"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, "invalid_request", "old_text (or search / edits) is required".into())
+            })?;
+        let new_s = params
+            .get("new_text")
+            .or_else(|| params.get("newText"))
+            .or_else(|| params.get("replace"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        edits.push((old_s.to_string(), new_s.to_string()));
+    }
+    if edits.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "invalid_request", "at least one edit is required".into()));
+    }
+
+    let _guard = daemon_scripts_lock().lock().await;
+    let mut scripts = load_daemon_scripts(db).await?;
+    let rec = scripts.get_mut(&script_id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "script_not_found",
+            format!("saved script '{script_id}' not found on daemon"),
+        )
+    })?;
+    let current_sha = sha256_hex_str(&rec.source);
+    if let Some(expected) = if_match {
+        if !expected.eq_ignore_ascii_case(&current_sha) {
+            return Err((
+                StatusCode::CONFLICT,
+                "sha256_mismatch",
+                format!("script changed concurrently (expected {expected}, actual {current_sha})"),
+            ));
+        }
+    }
+    let mut updated_source = rec.source.clone();
+    let mut total_replacements = 0usize;
+    for (idx, (old_s, new_s)) in edits.iter().enumerate() {
+        if old_s.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("edit[{idx}].old_text must not be empty"),
+            ));
+        }
+        let count = updated_source.matches(old_s.as_str()).count();
+        if count == 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "patch_target_not_found",
+                format!("edit[{idx}].old_text not found in script '{script_id}'"),
+            ));
+        }
+        if count > 1 && !replace_all {
+            return Err((
+                StatusCode::CONFLICT,
+                "patch_target_ambiguous",
+                format!("edit[{idx}].old_text matched {count} locations; pass more context or replace_all:true"),
+            ));
+        }
+        updated_source = if replace_all {
+            total_replacements += count;
+            updated_source.replace(old_s.as_str(), new_s.as_str())
+        } else {
+            total_replacements += 1;
+            updated_source.replacen(old_s.as_str(), new_s.as_str(), 1)
+        };
+    }
+    if updated_source.len() > 64 * 1024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "script_too_large",
+            "patched script source exceeds 64 KiB limit".into(),
+        ));
+    }
+    let new_sha = sha256_hex_str(&updated_source);
+    let new_lines = updated_source.lines().count();
+    let new_chars = updated_source.chars().count();
+    if !dry_run {
+        rec.source = updated_source;
+        rec.updated_at = now_unix_millis();
+        save_daemon_scripts(db, &scripts).await?;
+    }
+    Ok(json!({
+        "scriptId": script_id,
+        "patched": !dry_run,
+        "dryRun": dry_run,
+        "replacements": total_replacements,
+        "previousSha256": current_sha,
+        "sha256": new_sha,
+        "totalLines": new_lines,
+        "totalChars": new_chars,
+    }))
+}
+
+pub(crate) async fn handle_scripts_delete(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let script_id = validate_sync_segment(
+        required_str(params, "script_id", "scriptId")?,
+        "script_id",
+    )?;
+    let _guard = daemon_scripts_lock().lock().await;
+    let mut scripts = load_daemon_scripts(db).await?;
+    let deleted = scripts.remove(&script_id).is_some();
+    save_daemon_scripts(db, &scripts).await?;
+    Ok(json!({ "deleted": deleted }))
+}
+
+pub(crate) async fn handle_routines_upsert(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let idempotency_key = params
+        .get("idempotency_key")
+        .or_else(|| params.get("idempotencyKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref idem) = idempotency_key {
+        if let Ok(Some(existing)) = db.find_routine_by_idempotency_key(idem.clone()).await {
+            return Ok(json!({
+                "routineId": existing.routine_id,
+                "originChatId": existing.origin_chat_id,
+                "notifyPolicy": existing.notify_policy,
+                "priority": existing.priority,
+                "maxStoredRuns": existing.max_stored_runs,
+                "noopMarker": existing.noop_marker,
+                "oneShotOnAction": existing.one_shot_on_action,
+                "deduplicated": true,
+                "saved": true
+            }));
+        }
+    }
+
+    let routine_id = required_str(params, "routine_id", "routineId")?.to_string();
+    let space_id = params
+        .get("space_id")
+        .or_else(|| params.get("spaceId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("default")
+        .to_string();
+    let origin_chat_id = params
+        .get("origin_chat_id")
+        .or_else(|| params.get("originChatId"))
+        .or_else(|| params.get("chat_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let name = required_str(params, "name", "name")?.to_string();
+    let cron_expr = required_str(params, "cron_expr", "cronExpr")?.to_string();
+    let timezone = params
+        .get("timezone")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UTC")
+        .to_string();
+    let missed_policy = params
+        .get("missed_policy")
+        .or_else(|| params.get("missedPolicy"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("coalesce_latest")
+        .to_string();
+    let steps_json = params
+        .get("steps")
+        .map(|v| v.to_string())
+        .or_else(|| {
+            params
+                .get("steps_json")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "[]".to_string());
+    let enabled = params
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let parsed_steps = crate::scheduler::validate_routine_definition(
+        &cron_expr,
+        &timezone,
+        &missed_policy,
+        &steps_json,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, "invalid_routine", e.to_string()))?;
+    let is_recurring_script =
+        !cron_expr.trim().starts_with("once:") && parsed_steps.iter().any(|s| s.kind == "script");
+    let raw_notify_policy = params
+        .get("notify_policy")
+        .or_else(|| params.get("notifyPolicy"))
+        .or_else(|| params.get("notify_on"))
+        .or_else(|| params.get("notifyOn"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let notify_policy = match raw_notify_policy.as_deref() {
+        Some("action_or_error") | Some("action_only") => "action_or_error".to_string(),
+        Some("errors_only") => "errors_only".to_string(),
+        Some("every_run") => "every_run".to_string(),
+        _ if is_recurring_script => "action_or_error".to_string(),
+        _ => "every_run".to_string(),
+    };
+    let priority = params
+        .get("priority")
+        .or_else(|| params.get("notification_priority"))
+        .or_else(|| params.get("notificationPriority"))
+        .and_then(Value::as_str)
+        .map(crate::db::normalize_routine_priority)
+        .unwrap_or("medium")
+        .to_string();
+    let max_stored_runs = params
+        .get("max_stored_runs")
+        .or_else(|| params.get("maxStoredRuns"))
+        .or_else(|| params.get("retention_limit"))
+        .and_then(Value::as_i64)
+        .map(crate::db::clamp_max_stored_runs)
+        .unwrap_or_else(crate::db::default_max_stored_runs);
+    let noop_marker = params
+        .get("noop_marker")
+        .or_else(|| params.get("noopMarker"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let one_shot_on_action = params
+        .get("one_shot_on_action")
+        .or_else(|| params.get("oneShotOnAction"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    db.upsert_routine(RoutineRow {
+        routine_id: routine_id.clone(),
+        space_id,
+        origin_chat_id: origin_chat_id.clone(),
+        name,
+        cron_expr,
+        timezone,
+        missed_policy,
+        steps_json,
+        enabled,
+        updated_at: now_unix_millis(),
+        last_run_at: None,
+        last_status: None,
+        last_error: None,
+        notify_policy: notify_policy.clone(),
+        run_count: 0,
+        noop_count: 0,
+        action_count: 0,
+        last_noop_at: None,
+        last_noop_summary: None,
+        last_action_at: None,
+        last_action_summary: None,
+        last_output_summary: None,
+        priority: priority.clone(),
+        max_stored_runs,
+        noop_marker: noop_marker.clone(),
+        one_shot_on_action,
+        idempotency_key,
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+    Ok(json!({
+        "routineId": routine_id,
+        "originChatId": origin_chat_id,
+        "notifyPolicy": notify_policy,
+        "priority": priority,
+        "maxStoredRuns": max_stored_runs,
+        "noopMarker": noop_marker,
+        "oneShotOnAction": one_shot_on_action,
+        "deduplicated": false,
+        "saved": true
+    }))
+}
+
+pub(crate) async fn handle_routines_update(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let routine_id = required_str(params, "routine_id", "routineId")?.to_string();
+    let patch_obj = params.get("patch").unwrap_or(params);
+    let routines = db
+        .list_routines(false)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+    let existing = routines
+        .into_iter()
+        .find(|r| r.routine_id == routine_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("unknown routine '{routine_id}'"),
+            )
+        })?;
+
+    if let Some(expected_ts) = params
+        .get("if_match_updated_at")
+        .or_else(|| params.get("ifMatchUpdatedAt"))
+        .and_then(Value::as_i64)
+    {
+        if existing.updated_at != expected_ts {
+            return Err((
+                StatusCode::CONFLICT,
+                "updated_at_mismatch",
+                format!(
+                    "routine changed concurrently (expected updatedAt={expected_ts}, actual={})",
+                    existing.updated_at
+                ),
+            ));
+        }
+    }
+
+    let name = patch_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let cron_expr = patch_obj
+        .get("cron_expr")
+        .or_else(|| patch_obj.get("cronExpr"))
+        .or_else(|| patch_obj.get("cron"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let timezone = patch_obj
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let priority = patch_obj
+        .get("priority")
+        .or_else(|| patch_obj.get("notification_priority"))
+        .and_then(Value::as_str)
+        .map(|raw| {
+            let lower = raw.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "high" | "medium" | "low" => Ok(lower),
+                _ => Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "priority must be high, medium, or low".into(),
+                )),
+            }
+        })
+        .transpose()?;
+    let notify_policy = patch_obj
+        .get("notify_policy")
+        .or_else(|| patch_obj.get("notifyPolicy"))
+        .or_else(|| patch_obj.get("notify_on"))
+        .and_then(Value::as_str)
+        .map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "action_or_error" | "action_only" => Ok("action_or_error".to_string()),
+            "every_run" => Ok("every_run".to_string()),
+            "errors_only" => Ok("errors_only".to_string()),
+            _ => Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "notify_policy must be action_or_error, every_run, or errors_only".into(),
+            )),
+        })
+        .transpose()?;
+    let enabled = patch_obj.get("enabled").and_then(Value::as_bool);
+    let max_stored_runs = patch_obj
+        .get("max_stored_runs")
+        .or_else(|| patch_obj.get("maxStoredRuns"))
+        .or_else(|| patch_obj.get("retention_limit"))
+        .and_then(Value::as_i64)
+        .map(crate::db::clamp_max_stored_runs);
+    let noop_marker = if let Some(val) = patch_obj
+        .get("noop_marker")
+        .or_else(|| patch_obj.get("noopMarker"))
+    {
+        if val.is_null() {
+            Some(None)
+        } else {
+            Some(val.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+        }
+    } else {
+        None
+    };
+    let one_shot_on_action = patch_obj
+        .get("one_shot_on_action")
+        .or_else(|| patch_obj.get("oneShotOnAction"))
+        .and_then(Value::as_bool);
+
+    let mut steps_json_patch = patch_obj
+        .get("steps")
+        .map(|v| v.to_string())
+        .or_else(|| patch_obj.get("steps_json").and_then(Value::as_str).map(ToString::to_string));
+    if steps_json_patch.is_none() {
+        if let Some(new_script_args) = patch_obj
+            .get("script_args")
+            .or_else(|| patch_obj.get("scriptArgs"))
+        {
+            let mut steps_val: Value =
+                serde_json::from_str(&existing.steps_json).unwrap_or_else(|_| json!([]));
+            if let Some(arr) = steps_val.as_array_mut() {
+                for step in arr.iter_mut() {
+                    if step.get("kind").and_then(Value::as_str) == Some("script") {
+                        step["arguments"] = new_script_args.clone();
+                        break;
+                    }
+                }
+            }
+            steps_json_patch = Some(steps_val.to_string());
+        }
+    }
+
+    let eff_cron = cron_expr.as_deref().unwrap_or(&existing.cron_expr);
+    let eff_tz = timezone.as_deref().unwrap_or(&existing.timezone);
+    let eff_steps = steps_json_patch.as_deref().unwrap_or(&existing.steps_json);
+    crate::scheduler::validate_routine_definition(
+        eff_cron,
+        eff_tz,
+        &existing.missed_policy,
+        eff_steps,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, "invalid_routine", e.to_string()))?;
+
+    let updated = db
+        .patch_routine(
+            routine_id.clone(),
+            crate::db::RoutinePatch {
+                name,
+                cron_expr,
+                timezone,
+                priority,
+                notify_policy,
+                enabled,
+                steps_json: steps_json_patch,
+                max_stored_runs,
+                noop_marker,
+                one_shot_on_action,
+            },
+            now_unix_millis(),
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+    if let Some(keep) = max_stored_runs {
+        let _ = db.prune_occurrences_for_routine(routine_id.clone(), keep).await;
+    }
+    match updated {
+        Some(row) => Ok(json!({ "updated": true, "routine": row })),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown routine '{routine_id}'"),
+        )),
+    }
+}
+
+pub(crate) async fn handle_threads_inspect(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let chat_id = params
+        .get("chat_id")
+        .or_else(|| params.get("chatId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let turn_id = params
+        .get("turn_id")
+        .or_else(|| params.get("turnId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let offset = params.get("offset").and_then(Value::as_i64).unwrap_or(0).max(0);
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(20)
+        .clamp(1, 100);
+    let max_chars = params
+        .get("max_chars")
+        .or_else(|| params.get("maxChars"))
+        .or_else(|| params.get("max_chars_per_message"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1_200)
+        .clamp(100, 16_000) as usize;
+
+    if let Some(tid) = turn_id {
+        let row = db
+            .get_daemon_turn(tid.clone())
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+        return match row {
+            Some(t) => Ok(json!({
+                "source": "daemon_turn",
+                "turnId": t.turn_id,
+                "chatId": t.chat_id,
+                "status": t.status,
+                "modelId": t.model_id,
+                "steps": t.steps,
+                "startedAt": t.started_at,
+                "finishedAt": t.finished_at,
+                "replyPreview": redact_forensic_text(&t.reply_text).chars().take(max_chars).collect::<String>(),
+                "error": t.error_text.as_deref().map(redact_forensic_text),
+                "toolEvents": serde_json::from_str::<Value>(&t.tool_events_json).unwrap_or_else(|_| json!([])),
+            })),
+            None => Err((StatusCode::NOT_FOUND, "not_found", format!("turn '{tid}' not found"))),
+        };
+    }
+
+    let events = db
+        .pull_chat_sync_events(0, chat_id.clone(), 500)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+    let total = events.len();
+    let start = (offset as usize).min(total);
+    let end = start.saturating_add(limit as usize).min(total);
+    let slice: Vec<Value> = events[start..end]
+        .iter()
+        .map(|ev| {
+            let clean = redact_forensic_text(&ev.text);
+            let truncated = clean.chars().count() > max_chars;
+            json!({
+                "cursor": ev.cursor,
+                "chatId": ev.chat_id,
+                "messageId": ev.message_id,
+                "role": ev.role,
+                "state": ev.state,
+                "modelId": ev.model_id,
+                "turnId": ev.turn_id,
+                "createdAt": ev.created_at,
+                "text": clean.chars().take(max_chars).collect::<String>(),
+                "truncated": truncated,
+            })
+        })
+        .collect();
+    let has_more = end < total;
+    Ok(json!({
+        "source": "synced",
+        "chatId": chat_id,
+        "messages": slice,
+        "total": total,
+        "offset": start,
+        "limit": limit,
+        "hasMore": has_more,
+        "nextOffset": if has_more { Some(end) } else { None::<usize> },
+    }))
+}
+
+pub(crate) async fn handle_logs_read(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let source = params
+        .get("source")
+        .or_else(|| params.get("component"))
+        .and_then(Value::as_str)
+        .unwrap_or("daemon")
+        .trim()
+        .to_ascii_lowercase();
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let offset = params.get("offset").and_then(Value::as_i64).unwrap_or(0).max(0);
+    let max_chars = params
+        .get("max_chars")
+        .or_else(|| params.get("maxChars"))
+        .and_then(Value::as_u64)
+        .unwrap_or(12_000)
+        .clamp(500, 32_000) as usize;
+    let routine_id = params
+        .get("routine_id")
+        .or_else(|| params.get("routineId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let chat_id = params
+        .get("chat_id")
+        .or_else(|| params.get("chatId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut entries: Vec<Value> = Vec::new();
+    match source.as_str() {
+        "routine" | "routines" => {
+            let occs = db
+                .list_recent_occurrences_all(routine_id, limit, offset)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            for o in occs {
+                entries.push(json!({
+                    "kind": "routine.occurrence",
+                    "occurrenceId": o.occurrence_id,
+                    "routineId": o.routine_id,
+                    "status": o.status,
+                    "scheduledForMs": o.scheduled_for_ms,
+                    "startedAt": o.started_at,
+                    "finishedAt": o.finished_at,
+                    "summary": o.summary.as_deref().map(redact_forensic_text),
+                    "error": o.last_error.as_deref().map(redact_forensic_text),
+                }));
+            }
+        }
+        "turn_runner" | "turns" => {
+            let turns = db
+                .list_recent_daemon_turns(chat_id, limit, offset)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            for t in turns {
+                entries.push(json!({
+                    "kind": "turn.summary",
+                    "turnId": t.turn_id,
+                    "chatId": t.chat_id,
+                    "status": t.status,
+                    "modelId": t.model_id,
+                    "dialect": t.dialect,
+                    "steps": t.steps,
+                    "startedAt": t.started_at,
+                    "finishedAt": t.finished_at,
+                    "pausedReason": t.paused_reason,
+                    "error": t.error_text.as_deref().map(redact_forensic_text),
+                    "usage": serde_json::from_str::<Value>(&t.usage_json).unwrap_or_else(|_| json!({})),
+                    "toolEvents": serde_json::from_str::<Value>(&t.tool_events_json).unwrap_or_else(|_| json!([])),
+                }));
+            }
+        }
+        "browser" => {
+            let events = db
+                .list_recent_events(Some("browser.".to_string()), chat_id, limit, offset)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            for ev in events {
+                entries.push(json!({
+                    "seq": ev.seq,
+                    "kind": ev.kind,
+                    "runId": ev.run_id,
+                    "chatId": ev.chat_id,
+                    "createdAt": ev.created_at,
+                    "payload": redact_forensic_text(&ev.payload_json),
+                }));
+            }
+        }
+        _ => {
+            let events = db
+                .list_recent_events(None, chat_id, limit, offset)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            for ev in events {
+                entries.push(json!({
+                    "seq": ev.seq,
+                    "kind": ev.kind,
+                    "runId": ev.run_id,
+                    "chatId": ev.chat_id,
+                    "createdAt": ev.created_at,
+                    "payload": redact_forensic_text(&ev.payload_json),
+                }));
+            }
+        }
+    }
+
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for entry in entries {
+        let s = entry.to_string();
+        if used + s.len() > max_chars && !kept.is_empty() {
+            truncated = true;
+            break;
+        }
+        used += s.len();
+        kept.push(entry);
+    }
+
+    Ok(json!({
+        "source": source,
+        "redacted": true,
+        "count": kept.len(),
+        "offset": offset,
+        "limit": limit,
+        "truncated": truncated,
+        "entries": kept,
+    }))
+}
+
+pub(crate) async fn handle_diagnostics_export(
+    db: &DaemonDb,
+    params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let chat_id = params
+        .get("chat_id")
+        .or_else(|| params.get("chatId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut records: Vec<(i64, Value)> = Vec::new();
+
+    if let Ok(turns) = db.list_recent_daemon_turns(chat_id.clone(), limit.min(50), 0).await {
+        for t in turns {
+            let dur_ms = t
+                .finished_at
+                .map(|f| (f - t.started_at).max(0))
+                .unwrap_or(0);
+            let tool_events: Vec<Value> =
+                serde_json::from_str(&t.tool_events_json).unwrap_or_default();
+            records.push((
+                t.started_at,
+                json!({
+                    "v": 1,
+                    "ts": t.started_at,
+                    "src": "daemon",
+                    "kind": "turn.lifecycle",
+                    "trace_id": t.turn_id,
+                    "chat_id": t.chat_id,
+                    "dur_ms": dur_ms,
+                    "status": t.status,
+                    "err": t.error_text.as_deref().map(|m| json!({"msg": redact_forensic_text(m)})),
+                    "attrs": {
+                        "model": t.model_id,
+                        "dialect": t.dialect,
+                        "steps": t.steps,
+                        "paused_reason": t.paused_reason,
+                        "usage": serde_json::from_str::<Value>(&t.usage_json).unwrap_or_else(|_| json!({})),
+                        "tool_count": tool_events.len(),
+                    }
+                }),
+            ));
+            for (idx, te) in tool_events.into_iter().enumerate() {
+                records.push((
+                    t.started_at + (idx as i64) + 1,
+                    json!({
+                        "v": 1,
+                        "ts": t.started_at + (idx as i64) + 1,
+                        "src": "daemon",
+                        "kind": "tool.call",
+                        "trace_id": t.turn_id,
+                        "chat_id": t.chat_id,
+                        "dur_ms": te.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
+                        "status": if te.get("ok").and_then(Value::as_bool).unwrap_or(false) { "ok" } else { "error" },
+                        "attrs": te,
+                    }),
+                ));
+            }
+        }
+    }
+
+    let routines_by_id: std::collections::HashMap<String, RoutineRow> = db
+        .list_routines(false)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.routine_id.clone(), r))
+        .collect();
+    if let Ok(occs) = db.list_recent_occurrences_all(None, limit.min(100), 0).await {
+        for o in occs {
+            let rt = routines_by_id.get(&o.routine_id);
+            let policy = rt.map(|r| r.notify_policy.as_str()).unwrap_or("every_run");
+            let (_, matched_rule) = crate::scheduler::classify_routine_outcome_with_marker(
+                rt.map(|r| r.name.as_str()).unwrap_or(&o.routine_id),
+                o.raw_output.as_deref().or(o.summary.as_deref()).unwrap_or(""),
+                rt.and_then(|r| r.noop_marker.as_deref()),
+            );
+            let push_decision = if o.status == "noop" {
+                "suppressed_noop"
+            } else if o.status == "failed" {
+                "sent_error"
+            } else if policy == "errors_only" {
+                "suppressed_policy"
+            } else {
+                "sent_action"
+            };
+            let ts = o.finished_at.or(o.started_at).unwrap_or(o.scheduled_for_ms);
+            let dur_ms = match (o.started_at, o.finished_at) {
+                (Some(s), Some(f)) => (f - s).max(0),
+                _ => 0,
+            };
+            records.push((
+                ts,
+                json!({
+                    "v": 1,
+                    "ts": ts,
+                    "src": "daemon",
+                    "kind": "routine.run",
+                    "routine_id": o.routine_id,
+                    "dur_ms": dur_ms,
+                    "status": o.status,
+                    "err": o.last_error.as_deref().map(|m| json!({"msg": redact_forensic_text(m)})),
+                    "attrs": {
+                        "occurrence_id": o.occurrence_id,
+                        "notify_policy": policy,
+                        "matched_rule": matched_rule,
+                        "push_decision": push_decision,
+                        "summary": o.summary.as_deref().map(redact_forensic_text),
+                    }
+                }),
+            ));
+        }
+    }
+
+    if let Ok(effects) = db.list_effects(None).await {
+        for eff in effects.into_iter().take(limit.min(100) as usize) {
+            records.push((
+                eff.updated_at,
+                json!({
+                    "v": 1,
+                    "ts": eff.updated_at,
+                    "src": "daemon",
+                    "kind": "hitl.effect",
+                    "effect_id": eff.effect_id,
+                    "status": eff.status,
+                    "err": eff.last_error.as_deref().map(|m| json!({"msg": redact_forensic_text(m)})),
+                    "attrs": {
+                        "effect_kind": eff.kind,
+                        "target": eff.target,
+                        "decision_by": eff.decision_by,
+                        "created_at": eff.created_at,
+                    }
+                }),
+            ));
+        }
+    }
+
+    records.sort_by_key(|(ts, _)| *ts);
+    let total = records.len();
+    let tail_start = total.saturating_sub(limit as usize);
+    let items: Vec<Value> = records.into_iter().skip(tail_start).map(|(_, v)| v).collect();
+    Ok(json!({
+        "v": 1,
+        "redacted": true,
+        "daemonVersion": DAEMON_VERSION,
+        "serverTimeMs": now_unix_millis(),
+        "count": items.len(),
+        "records": items,
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DaemonScriptRecord {
@@ -2745,60 +3782,92 @@ async fn handle_approval_decision(
         );
     }
 
-    let decided = match state
+    match settle_effect_decision(
+        &state,
+        &effect_id,
+        approved,
+        device.device_id.clone(),
+        decision_req.decision_signature_hex.clone(),
+    )
+    .await
+    {
+        Ok(settled) => Json(json!({ "effect": settled })).into_response(),
+        Err((code, msg)) => api_error(code, &msg),
+    }
+}
+
+async fn settle_effect_decision(
+    state: &AppState,
+    effect_id: &str,
+    approved: bool,
+    decision_by: String,
+    decision_sig_hex: String,
+) -> Result<crate::db::DaemonEffectRow, (StatusCode, String)> {
+    let decided = state
         .db
         .decide_effect(
-            effect_id.clone(),
+            effect_id.to_string(),
             approved,
-            device.device_id.clone(),
-            decision_req.decision_signature_hex.clone(),
+            decision_by.clone(),
+            decision_sig_hex,
         )
         .await
-    {
-        Ok(e) => e,
-        Err(e) => return api_error(StatusCode::CONFLICT, &e.to_string()),
-    };
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
 
     if !approved {
         let _ = state
             .db
             .append_event(
                 "effect.denied",
-                Some(effect_id.clone()),
+                Some(effect_id.to_string()),
                 None,
-                json!({ "effectId": effect_id, "by": device.device_id }).to_string(),
+                json!({ "effectId": effect_id, "by": decision_by }).to_string(),
             )
             .await;
-        return Json(json!({ "effect": decided })).into_response();
+        let denied_json = json!({
+            "status": "denied",
+            "ok": false,
+            "effectId": effect_id,
+            "message": "User denied approval for this action.",
+        })
+        .to_string();
+        state
+            .turn_runner
+            .notify_approval_decision(effect_id, false, denied_json)
+            .await;
+        return Ok(decided);
     }
 
     // TX5 durability barrier: commit `approved -> dispatching` under PRAGMA synchronous=FULL
-    // BEFORE invoking the external MCP tool or webhook.
-    let dispatching = match state.db.begin_effect_dispatch_tx5(effect_id.clone()).await {
-        Ok(e) => e,
-        Err(e) => return api_error(StatusCode::CONFLICT, &e.to_string()),
-    };
+    // BEFORE invoking the external MCP tool or browser commit.
+    let dispatching = state
+        .db
+        .begin_effect_dispatch_tx5(effect_id.to_string())
+        .await
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
 
-    let (final_status, result_json, last_error) = execute_approved_effect(&state, &dispatching).await;
-    let settled = match state
+    let (final_status, result_json, last_error) = execute_approved_effect(state, &dispatching).await;
+    let settled = state
         .db
         .complete_effect(
-            effect_id.clone(),
+            effect_id.to_string(),
             final_status.to_string(),
             result_json,
             last_error,
         )
         .await
-    {
-        Ok(e) => e,
-        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let ev_kind = if settled.status == "succeeded" {
+        "effect.completed".to_string()
+    } else {
+        format!("effect.{}", settled.status)
+    };
     let ev_seq = state
         .db
         .append_event(
-            format!("effect.{}", settled.status),
-            Some(effect_id.clone()),
+            ev_kind,
+            Some(effect_id.to_string()),
             None,
             json!({
                 "effectId": settled.effect_id,
@@ -2810,6 +3879,65 @@ async fn handle_approval_decision(
         .await
         .map(|row| row.seq.max(0) as u64)
         .unwrap_or(0);
+
+    // 1. Auto-resume any suspended TurnRunner turn waiting on this effect_id!
+    let turn_payload = settled.result_json.clone().unwrap_or_else(|| {
+        json!({
+            "status": settled.status,
+            "ok": settled.status == "succeeded",
+            "effectId": settled.effect_id,
+            "error": settled.last_error,
+        })
+        .to_string()
+    });
+    let turn_resumed = state
+        .turn_runner
+        .notify_approval_decision(effect_id, settled.status == "succeeded", turn_payload)
+        .await;
+
+    // 2. Auto-resume any paused routine occurrence waiting on this effect_id!
+    if !turn_resumed {
+        if let Some(ref occ_id) = settled.occurrence_id {
+            let payload_val: Value =
+                serde_json::from_str(&settled.payload_json).unwrap_or(Value::Null);
+            let step_idx = payload_val
+                .get("step_index")
+                .or_else(|| payload_val.get("stepIndex"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let out_txt = settled
+                .result_json
+                .clone()
+                .or_else(|| settled.last_error.clone())
+                .unwrap_or_else(|| settled.status.clone());
+            let _ = state
+                .db
+                .upsert_checkpoint(crate::db::RoutineCheckpointRow {
+                    occurrence_id: occ_id.clone(),
+                    step_index: step_idx,
+                    output_text: out_txt,
+                    tainted: false,
+                    updated_at: now_unix_millis(),
+                })
+                .await;
+            if let Ok(routines) = state.db.list_routines(false).await {
+                let target_occ = occ_id.clone();
+                if let Some(rt) = routines.into_iter().find(|r| {
+                    target_occ.starts_with(&format!("occ_{}_", r.routine_id))
+                        || payload_val
+                            .get("routine_id")
+                            .and_then(Value::as_str)
+                            == Some(r.routine_id.as_str())
+                }) {
+                    let sched = Arc::clone(&state.scheduler);
+                    tokio::spawn(async move {
+                        let _ = sched.execute_occurrence(&rt, &target_occ).await;
+                    });
+                }
+            }
+        }
+    }
+
     if matches!(
         settled.status.as_str(),
         "succeeded" | "completed" | "failed" | "outcome_unknown"
@@ -2842,7 +3970,7 @@ async fn handle_approval_decision(
             .await;
     }
 
-    Json(json!({ "effect": settled })).into_response()
+    Ok(settled)
 }
 
 async fn execute_approved_effect(
@@ -2883,11 +4011,33 @@ async fn execute_approved_effect(
             }
             Err(err) => ("failed", None, Some(err.to_string())),
         }
-    } else {
+    } else if effect.kind == "browser.commit" {
+        let mut act_params = payload
+            .get("browserParams")
+            .and_then(Value::as_object)
+            .cloned()
+            .or_else(|| payload.as_object().cloned())
+            .unwrap_or_default();
+        act_params.insert("approved".to_string(), json!(true));
+        match state
+            .browser_handler
+            .handle_rpc("browser.act", Value::Object(act_params))
+            .await
+        {
+            Ok(val) => ("succeeded", Some(val.to_string()), None),
+            Err(err) => ("failed", None, Some(err.to_string())),
+        }
+    } else if effect.kind == "webhook" {
         (
             "succeeded",
             Some(json!({ "acknowledged": true, "kind": effect.kind }).to_string()),
             None,
+        )
+    } else {
+        (
+            "failed",
+            None,
+            Some(format!("no_executor for effect kind '{}'", effect.kind)),
         )
     }
 }
