@@ -490,6 +490,10 @@ enum DbCommand {
         decision_sig_hex: String,
         reply: oneshot::Sender<Result<DaemonEffectRow, DbError>>,
     },
+    ExpireEffect {
+        effect_id: String,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
     /// TX5: Atomically transitions `approved -> dispatching` with `PRAGMA synchronous = FULL` commit
     /// BEFORE any external side effect is dispatched.
     BeginEffectDispatchTx5 {
@@ -1086,6 +1090,11 @@ impl DaemonDb {
             reply,
         })
         .await
+    }
+
+    pub async fn expire_effect(&self, effect_id: String) -> Result<bool, DbError> {
+        self.call(|reply| DbCommand::ExpireEffect { effect_id, reply })
+            .await
     }
 
     pub async fn begin_effect_dispatch_tx5(
@@ -1953,6 +1962,19 @@ fn handle_command(
                     .optional()?;
                 Ok(row)
             })();
+            let _ = reply.send(res);
+        }
+        DbCommand::ExpireEffect { effect_id, reply } => {
+            let now = now_unix_millis();
+            let res = conn
+                .execute(
+                    "UPDATE daemon_effects
+                     SET status = 'expired', updated_at = ?1
+                     WHERE effect_id = ?2 AND status = 'pending_approval'",
+                    params![now, effect_id],
+                )
+                .map(|changed| changed > 0)
+                .map_err(DbError::from);
             let _ = reply.send(res);
         }
         DbCommand::FindRoutineByIdempotencyKey {
@@ -3045,16 +3067,26 @@ fn handle_command(
         }
         DbCommand::FailOrphanedRunningTurns { reply } => {
             let now = now_unix_millis();
-            let res = conn
-                .execute(
+            let res = (|| -> Result<usize, DbError> {
+                let _ = conn.execute(
+                    "UPDATE daemon_effects
+                     SET status = 'expired', updated_at = ?1
+                     WHERE status = 'pending_approval'
+                       AND occurrence_id IN (
+                           SELECT turn_id FROM daemon_turns WHERE status IN ('running', 'awaiting_approval')
+                       )",
+                    params![now],
+                )?;
+                let changed = conn.execute(
                     "UPDATE daemon_turns
-                     SET status = 'failed',
+                     SET status = 'interrupted',
                          finished_at = COALESCE(finished_at, ?1),
                          error_text = COALESCE(error_text, 'daemon restarted while turn was running')
-                     WHERE status = 'running'",
+                     WHERE status IN ('running', 'awaiting_approval')",
                     params![now],
-                )
-                .map_err(DbError::from);
+                )?;
+                Ok(changed)
+            })();
             let _ = reply.send(res);
         }
         DbCommand::CheckpointWal { reply } => {

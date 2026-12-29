@@ -1664,12 +1664,51 @@ impl RoutineScheduler {
                         .await
                         .map_err(|(_, _, msg)| SchedulerError::Execution(msg))?;
                     let exit_code = res.get("exitCode").and_then(Value::as_i64).unwrap_or(-1);
+                    let timed_out = res.get("timedOut").and_then(Value::as_bool).unwrap_or(false);
                     let stdout = res.get("stdout").and_then(Value::as_str).unwrap_or("").trim().to_string();
                     let stderr = res.get("stderr").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                    if exit_code != 0 {
-                        Err(SchedulerError::Execution(format!(
-                            "script '{script_id}' exited with {exit_code}: {stderr}"
-                        )))
+                    if timed_out || exit_code != 0 {
+                        let kira_err_line = stdout
+                            .lines()
+                            .find_map(|l| l.trim().strip_prefix("KIRA_ERROR:"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let raw_detail = if let Some(ke) = kira_err_line {
+                            ke.to_string()
+                        } else if !stderr.is_empty() {
+                            stderr.chars().rev().take(600).collect::<String>().chars().rev().collect()
+                        } else if !stdout.is_empty() {
+                            stdout.chars().rev().take(600).collect::<String>().chars().rev().collect()
+                        } else {
+                            String::new()
+                        };
+                        let redacted = crate::server::redact_forensic_text(&raw_detail);
+                        let msg = if timed_out {
+                            if redacted.is_empty() {
+                                format!("script '{script_id}' timed out after 30s")
+                            } else {
+                                format!("script '{script_id}' timed out after 30s: {redacted}")
+                            }
+                        } else if redacted.is_empty() {
+                            format!("script '{script_id}' exited with {exit_code}")
+                        } else {
+                            format!("script '{script_id}' exited with {exit_code}: {redacted}")
+                        };
+                        let _ = self
+                            .db
+                            .update_occurrence_outcome(
+                                occurrence_id.to_string(),
+                                "running".to_string(),
+                                None,
+                                None,
+                                Some(msg.clone()),
+                                None,
+                                Some(crate::server::redact_forensic_text(
+                                    &if !stdout.is_empty() { stdout } else { stderr },
+                                ).chars().take(4_000).collect()),
+                            )
+                            .await;
+                        Err(SchedulerError::Execution(msg))
                     } else {
                         Ok((if stdout.is_empty() { res.to_string() } else { stdout }, true))
                     }

@@ -4145,11 +4145,94 @@ async fn execute_approved_effect(
             Ok(val) => ("succeeded", Some(val.to_string()), None),
             Err((_, _, msg)) => ("failed", None, Some(msg)),
         }
+    } else if effect.kind == "script.run" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        let script_id = params
+            .get("script_id")
+            .or_else(|| params.get("scriptId"))
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let script_args = params
+            .get("args")
+            .or_else(|| params.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let timeout_secs = params
+            .get("timeout_secs")
+            .or_else(|| params.get("timeoutSecs"))
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 120);
+        match run_saved_script_on_db(&state.db, script_id, &script_args, timeout_secs).await {
+            Ok(val) => {
+                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                if ok {
+                    ("succeeded", Some(val.to_string()), None)
+                } else {
+                    ("failed", Some(val.to_string()), Some("script_failed".into()))
+                }
+            }
+            Err((_, _, msg)) => ("failed", None, Some(msg)),
+        }
     } else if effect.kind == "daemon.schedule_create" {
         let params = payload.get("params").cloned().unwrap_or(payload);
         match handle_routines_upsert(&state.db, &params).await {
             Ok(val) => ("succeeded", Some(val.to_string()), None),
             Err((_, _, msg)) => ("failed", None, Some(msg)),
+        }
+    } else if effect.kind == "daemon.routine_update" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        match handle_routines_update(&state.db, &params).await {
+            Ok(val) => ("succeeded", Some(val.to_string()), None),
+            Err((_, _, msg)) => ("failed", None, Some(msg)),
+        }
+    } else if effect.kind == "daemon.routine_control" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        let routine_id = params
+            .get("routine_id")
+            .or_else(|| params.get("routineId"))
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let action = params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "pause" | "disable" => match state.db.set_routine_enabled(routine_id.clone(), false, now_unix_millis()).await {
+                Ok(u) => ("succeeded", Some(json!({ "routineId": routine_id, "enabled": false, "updated": u }).to_string()), None),
+                Err(e) => ("failed", None, Some(e.to_string())),
+            },
+            "resume" | "enable" => match state.db.set_routine_enabled(routine_id.clone(), true, now_unix_millis()).await {
+                Ok(u) => ("succeeded", Some(json!({ "routineId": routine_id, "enabled": true, "updated": u }).to_string()), None),
+                Err(e) => ("failed", None, Some(e.to_string())),
+            },
+            "delete" | "remove" => match state.db.delete_routine(routine_id.clone()).await {
+                Ok(d) => ("succeeded", Some(json!({ "routineId": routine_id, "deleted": d }).to_string()), None),
+                Err(e) => ("failed", None, Some(e.to_string())),
+            },
+            _ => ("failed", None, Some(format!("invalid_action: {action}"))),
+        }
+    } else if effect.kind == "daemon.routine_delete" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        let routine_id = params
+            .get("routine_id")
+            .or_else(|| params.get("routineId"))
+            .or_else(|| params.get("schedule_id"))
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        match state.db.delete_routine(routine_id.clone()).await {
+            Ok(d) => ("succeeded", Some(json!({ "routineId": routine_id, "deleted": d }).to_string()), None),
+            Err(e) => ("failed", None, Some(e.to_string())),
         }
     } else if effect.kind == "daemon.exec" {
         let params = payload.get("params").cloned().unwrap_or(payload);
@@ -4163,7 +4246,10 @@ async fn execute_approved_effect(
             .and_then(Value::as_u64)
             .unwrap_or(30)
             .clamp(1, 120);
-        let cwd = resolve_exec_cwd(params.get("cwd").and_then(Value::as_str));
+        let cwd = match resolve_exec_cwd(params.get("cwd").and_then(Value::as_str)) {
+            Ok(p) => p,
+            Err(msg) => return ("failed", None, Some(msg)),
+        };
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg("-lc")
             .arg(cmd_str)
@@ -4670,21 +4756,22 @@ async fn wait_for_ws_auth(
     Err("connection closed before auth".to_string())
 }
 
-pub(crate) fn resolve_exec_cwd(requested: Option<&str>) -> std::path::PathBuf {
+pub(crate) fn resolve_exec_cwd(requested: Option<&str>) -> Result<std::path::PathBuf, String> {
     let root = default_workspace_root();
     let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
-        return root;
+        return Ok(root);
     };
     let cand = if std::path::Path::new(raw).is_absolute() {
         std::path::PathBuf::from(raw)
     } else {
         root.join(raw)
     };
-    if cand.is_dir() {
-        cand
-    } else {
-        root
+    let canonical = std::fs::canonicalize(&cand)
+        .map_err(|_| format!("invalid_cwd: directory '{raw}' does not exist"))?;
+    if !canonical.is_dir() {
+        return Err(format!("invalid_cwd: '{raw}' is not a directory"));
     }
+    Ok(canonical)
 }
 
 fn required_str_any<'a>(
