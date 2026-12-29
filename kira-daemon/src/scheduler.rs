@@ -1289,7 +1289,8 @@ impl RoutineScheduler {
                 .map_err(|e| SchedulerError::Db(e.to_string()))?;
             let is_one_shot = routine.cron_expr.trim().starts_with("once:");
             let since_ms = match last_ms {
-                Some(prev) => prev,
+                Some(prev) if is_one_shot => prev,
+                Some(prev) => prev.max(routine.updated_at.min(now_ms)),
                 None if is_one_shot => 0,
                 None => routine.updated_at.min(now_ms - 60_000),
             };

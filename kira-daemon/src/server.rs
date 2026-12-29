@@ -808,7 +808,7 @@ async fn dispatch_rpc(
         "scripts.delete" => handle_scripts_delete(&state.db, &params).await,
         "scripts.run" => {
             let script_id = validate_sync_segment(
-                required_str(&params, "script_id", "scriptId")?,
+                required_str_any(&params, &["script_id", "scriptId", "id"])?,
                 "script_id",
             )?;
             let args = params
@@ -995,7 +995,7 @@ async fn dispatch_rpc(
         "routines.upsert" => handle_routines_upsert(&state.db, &params).await,
         "routines.update" => handle_routines_update(&state.db, &params).await,
         "routines.set_enabled" => {
-            let routine_id = required_str(&params, "routine_id", "routineId")?;
+            let routine_id = required_str_any(&params, &["routine_id", "routineId", "schedule_id", "scheduleId", "id"])?;
             let enabled = params
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -1014,7 +1014,7 @@ async fn dispatch_rpc(
             Ok(json!({ "routineId": routine_id, "enabled": enabled, "updated": updated }))
         }
         "routines.update_notify_policy" => {
-            let routine_id = required_str(&params, "routine_id", "routineId")?;
+            let routine_id = required_str_any(&params, &["routine_id", "routineId", "schedule_id", "scheduleId", "id"])?;
             let raw = params
                 .get("notify_policy")
                 .or_else(|| params.get("notifyPolicy"))
@@ -1047,7 +1047,7 @@ async fn dispatch_rpc(
             Ok(json!({ "routineId": routine_id, "notifyPolicy": normalized, "updated": updated }))
         }
         "routines.update_settings" => {
-            let routine_id = required_str(&params, "routine_id", "routineId")?;
+            let routine_id = required_str_any(&params, &["routine_id", "routineId", "schedule_id", "scheduleId", "id"])?;
             let priority = params
                 .get("priority")
                 .or_else(|| params.get("notification_priority"))
@@ -1112,7 +1112,7 @@ async fn dispatch_rpc(
             }))
         }
         "routines.delete" => {
-            let routine_id = required_str(&params, "routine_id", "routineId")?;
+            let routine_id = required_str_any(&params, &["routine_id", "routineId", "schedule_id", "scheduleId", "id"])?;
             let deleted = state
                 .db
                 .delete_routine(routine_id.to_string())
@@ -1121,7 +1121,7 @@ async fn dispatch_rpc(
             Ok(json!({ "deleted": deleted }))
         }
         "routines.occurrences" => {
-            let routine_id = required_str(&params, "routine_id", "routineId")?;
+            let routine_id = required_str_any(&params, &["routine_id", "routineId", "schedule_id", "scheduleId", "id"])?;
             let limit = params
                 .get("limit")
                 .and_then(|v| v.as_i64())
@@ -1150,7 +1150,7 @@ async fn dispatch_rpc(
             }))
         }
         "routines.trigger_now" => {
-            let routine_id = required_str(&params, "routine_id", "routineId")?;
+            let routine_id = required_str_any(&params, &["routine_id", "routineId", "schedule_id", "scheduleId", "id"])?;
             let routines = state
                 .db
                 .list_routines(false)
@@ -2123,7 +2123,7 @@ pub(crate) async fn handle_scripts_list(
         .get("include_source")
         .or_else(|| params.get("includeSource"))
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or(false);
     let query = params
         .get("query")
         .and_then(Value::as_str)
@@ -2185,7 +2185,7 @@ pub(crate) async fn handle_scripts_inspect(
     params: &Value,
 ) -> Result<Value, (StatusCode, &'static str, String)> {
     let script_id = validate_sync_segment(
-        required_str(params, "script_id", "scriptId")?,
+        required_str_any(params, &["script_id", "scriptId", "id"])?,
         "script_id",
     )?;
     let part = params
@@ -2288,7 +2288,7 @@ pub(crate) async fn handle_scripts_save(
     params: &Value,
 ) -> Result<Value, (StatusCode, &'static str, String)> {
     let script_id = validate_sync_segment(
-        required_str(params, "script_id", "scriptId")?,
+        required_str_any(params, &["script_id", "scriptId", "id"])?,
         "script_id",
     )?;
     let name = params
@@ -2374,7 +2374,7 @@ pub(crate) async fn handle_scripts_patch(
     params: &Value,
 ) -> Result<Value, (StatusCode, &'static str, String)> {
     let script_id = validate_sync_segment(
-        required_str(params, "script_id", "scriptId")?,
+        required_str_any(params, &["script_id", "scriptId", "id"])?,
         "script_id",
     )?;
     let if_match = params
@@ -2410,7 +2410,9 @@ pub(crate) async fn handle_scripts_patch(
                 .or_else(|| item.get("newText"))
                 .or_else(|| item.get("replace"))
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .ok_or_else(|| {
+                    (StatusCode::BAD_REQUEST, "invalid_request", "each edit requires new_text (pass \"\" explicitly to delete)".into())
+                })?;
             edits.push((old_s.to_string(), new_s.to_string()));
         }
     } else {
@@ -2427,7 +2429,9 @@ pub(crate) async fn handle_scripts_patch(
             .or_else(|| params.get("newText"))
             .or_else(|| params.get("replace"))
             .and_then(Value::as_str)
-            .unwrap_or("");
+            .ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, "invalid_request", "new_text is required (pass \"\" explicitly to delete)".into())
+            })?;
         edits.push((old_s.to_string(), new_s.to_string()));
     }
     if edits.is_empty() {
@@ -2518,7 +2522,7 @@ pub(crate) async fn handle_scripts_delete(
     params: &Value,
 ) -> Result<Value, (StatusCode, &'static str, String)> {
     let script_id = validate_sync_segment(
-        required_str(params, "script_id", "scriptId")?,
+        required_str_any(params, &["script_id", "scriptId", "id"])?,
         "script_id",
     )?;
     let _guard = daemon_scripts_lock().lock().await;
@@ -2555,7 +2559,7 @@ pub(crate) async fn handle_routines_upsert(
         }
     }
 
-    let routine_id = required_str(params, "routine_id", "routineId")?.to_string();
+    let routine_id = required_str_any(params, &["routine_id", "routineId", "schedule_id", "scheduleId", "id"])?.to_string();
     let space_id = params
         .get("space_id")
         .or_else(|| params.get("spaceId"))
@@ -2696,7 +2700,7 @@ pub(crate) async fn handle_routines_update(
     db: &DaemonDb,
     params: &Value,
 ) -> Result<Value, (StatusCode, &'static str, String)> {
-    let routine_id = required_str(params, "routine_id", "routineId")?.to_string();
+    let routine_id = required_str_any(params, &["routine_id", "routineId", "schedule_id", "scheduleId", "id"])?.to_string();
     let patch_obj = params.get("patch").unwrap_or(params);
     let routines = db
         .list_routines(false)
@@ -3004,6 +3008,40 @@ pub(crate) async fn handle_logs_read(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let include_full_reply = params
+        .get("include_full_reply")
+        .or_else(|| params.get("includeFullReply"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let turn_id_filter = params
+        .get("turn_id")
+        .or_else(|| params.get("turnId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let include_tool_events = params
+        .get("include_tool_events")
+        .or_else(|| params.get("includeToolEvents"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| turn_id_filter.is_some());
+    let include_running = params
+        .get("include_running")
+        .or_else(|| params.get("includeRunning"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| turn_id_filter.is_some());
+    let step_offset = params
+        .get("step_offset")
+        .or_else(|| params.get("stepOffset"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let step_limit = params
+        .get("step_limit")
+        .or_else(|| params.get("stepLimit"))
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1, 200) as usize)
+        .unwrap_or(40);
+
     let mut entries: Vec<Value> = Vec::new();
     match source.as_str() {
         "routine" | "routines" => {
@@ -3026,12 +3064,24 @@ pub(crate) async fn handle_logs_read(
             }
         }
         "turn_runner" | "turns" => {
+            let fetch_limit = if turn_id_filter.is_some() { 100 } else { limit };
+            let fetch_offset = if turn_id_filter.is_some() { 0 } else { offset };
             let turns = db
-                .list_recent_daemon_turns(chat_id, limit, offset)
+                .list_recent_daemon_turns(chat_id, fetch_limit, fetch_offset)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             for t in turns {
-                entries.push(json!({
+                if let Some(ref want_tid) = turn_id_filter {
+                    if &t.turn_id != want_tid {
+                        continue;
+                    }
+                } else if !include_running && t.status == "running" {
+                    continue;
+                }
+                let all_tool_events: Vec<Value> =
+                    serde_json::from_str(&t.tool_events_json).unwrap_or_default();
+                let tool_count = all_tool_events.len();
+                let mut item = json!({
                     "kind": "turn.summary",
                     "turnId": t.turn_id,
                     "chatId": t.chat_id,
@@ -3039,13 +3089,22 @@ pub(crate) async fn handle_logs_read(
                     "modelId": t.model_id,
                     "dialect": t.dialect,
                     "steps": t.steps,
+                    "toolCount": tool_count,
                     "startedAt": t.started_at,
                     "finishedAt": t.finished_at,
                     "pausedReason": t.paused_reason,
+                    "canContinue": t.can_continue,
                     "error": t.error_text.as_deref().map(redact_forensic_text),
                     "usage": serde_json::from_str::<Value>(&t.usage_json).unwrap_or_else(|_| json!({})),
-                    "toolEvents": serde_json::from_str::<Value>(&t.tool_events_json).unwrap_or_else(|_| json!([])),
-                }));
+                });
+                if include_tool_events {
+                    let start = step_offset.min(all_tool_events.len());
+                    let end = start.saturating_add(step_limit).min(all_tool_events.len());
+                    item["toolEvents"] = Value::Array(all_tool_events[start..end].to_vec());
+                    item["stepOffset"] = json!(start);
+                    item["hasMoreSteps"] = json!(end < all_tool_events.len());
+                }
+                entries.push(item);
             }
         }
         "browser" => {
@@ -3054,13 +3113,16 @@ pub(crate) async fn handle_logs_read(
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             for ev in events {
+                let redacted_str = redact_forensic_text(&ev.payload_json);
+                let payload_val = serde_json::from_str::<Value>(&redacted_str)
+                    .unwrap_or_else(|_| Value::String(redacted_str));
                 entries.push(json!({
                     "seq": ev.seq,
                     "kind": ev.kind,
                     "runId": ev.run_id,
                     "chatId": ev.chat_id,
                     "createdAt": ev.created_at,
-                    "payload": redact_forensic_text(&ev.payload_json),
+                    "payload": payload_val,
                 }));
             }
         }
@@ -3070,13 +3132,25 @@ pub(crate) async fn handle_logs_read(
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             for ev in events {
+                let redacted_str = redact_forensic_text(&ev.payload_json);
+                let mut payload_val = serde_json::from_str::<Value>(&redacted_str)
+                    .unwrap_or_else(|_| Value::String(redacted_str));
+                if !include_full_reply {
+                    if let Some(obj) = payload_val.as_object_mut() {
+                        if let Some(fr) = obj.remove("full_reply") {
+                            let fr_len = fr.as_str().map(|s| s.chars().count()).unwrap_or(0);
+                            obj.insert("full_reply_omitted".to_string(), json!(true));
+                            obj.insert("full_reply_chars".to_string(), json!(fr_len));
+                        }
+                    }
+                }
                 entries.push(json!({
                     "seq": ev.seq,
                     "kind": ev.kind,
                     "runId": ev.run_id,
                     "chatId": ev.chat_id,
                     "createdAt": ev.created_at,
-                    "payload": redact_forensic_text(&ev.payload_json),
+                    "payload": payload_val,
                 }));
             }
         }
@@ -3087,7 +3161,15 @@ pub(crate) async fn handle_logs_read(
     let mut truncated = false;
     for entry in entries {
         let s = entry.to_string();
-        if used + s.len() > max_chars && !kept.is_empty() {
+        if used + s.len() > max_chars {
+            if kept.is_empty() {
+                let clipped: String = s.chars().take(max_chars.saturating_sub(64)).collect();
+                kept.push(json!({
+                    "truncatedEntry": true,
+                    "originalChars": s.chars().count(),
+                    "preview": clipped,
+                }));
+            }
             truncated = true;
             break;
         }
@@ -3156,11 +3238,15 @@ pub(crate) async fn handle_diagnostics_export(
                 }),
             ));
             for (idx, te) in tool_events.into_iter().enumerate() {
+                let ev_ts = te
+                    .get("startedAt")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| t.started_at + (idx as i64) + 1);
                 records.push((
-                    t.started_at + (idx as i64) + 1,
+                    ev_ts,
                     json!({
                         "v": 1,
-                        "ts": t.started_at + (idx as i64) + 1,
+                        "ts": ev_ts,
                         "src": "daemon",
                         "kind": "tool.call",
                         "trace_id": t.turn_id,
@@ -3190,7 +3276,9 @@ pub(crate) async fn handle_diagnostics_export(
                 o.raw_output.as_deref().or(o.summary.as_deref()).unwrap_or(""),
                 rt.and_then(|r| r.noop_marker.as_deref()),
             );
-            let push_decision = if o.status == "noop" {
+            let push_decision = if o.status == "skipped_coalesced" {
+                "skipped_coalesced"
+            } else if o.status == "noop" {
                 "suppressed_noop"
             } else if o.status == "failed" {
                 "sent_error"
@@ -3350,17 +3438,25 @@ pub(crate) async fn run_saved_script_on_db(
             c
         }
     };
+    let normalized_args: Value = match args {
+        Value::String(s) => serde_json::from_str::<Value>(s.trim())
+            .ok()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({})),
+        Value::Null => json!({}),
+        other => other.clone(),
+    };
     scrub_child_env(&mut cmd);
     cmd.current_dir(&cwd)
         .env("KIRA_SCRIPT_ID", &script.script_id)
-        .env("KIRA_ARGS_JSON", args.to_string())
+        .env("KIRA_ARGS_JSON", normalized_args.to_string())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    if let Some(obj) = args.as_object() {
+    if let Some(obj) = normalized_args.as_object() {
         for (k, v) in obj {
             let sanitized_key: String = k
                 .chars()
@@ -3386,7 +3482,7 @@ pub(crate) async fn run_saved_script_on_db(
     })?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(args.to_string().as_bytes()).await;
+        let _ = stdin.write_all(normalized_args.to_string().as_bytes()).await;
     }
 
     match wait_child_bounded(&mut child, timeout_secs, 64 * 1024, 32 * 1024).await {
@@ -3412,6 +3508,8 @@ pub(crate) async fn run_saved_script_on_db(
                 }
             }
             Ok(json!({
+                "status": if exit_code == 0 { "ok" } else { "error" },
+                "ok": exit_code == 0,
                 "scriptId": script.script_id,
                 "runtime": script.runtime,
                 "exitCode": exit_code,
@@ -3422,6 +3520,8 @@ pub(crate) async fn run_saved_script_on_db(
             }))
         }
         Ok(BoundedExecOutput::TimedOut) => Ok(json!({
+            "status": "error",
+            "ok": false,
             "scriptId": script.script_id,
             "runtime": script.runtime,
             "exitCode": -1,
@@ -4027,6 +4127,119 @@ async fn execute_approved_effect(
             Ok(val) => ("succeeded", Some(val.to_string()), None),
             Err(err) => ("failed", None, Some(err.to_string())),
         }
+    } else if effect.kind == "script.patch" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        match handle_scripts_patch(&state.db, &params).await {
+            Ok(val) => ("succeeded", Some(val.to_string()), None),
+            Err((_, _, msg)) => ("failed", None, Some(msg)),
+        }
+    } else if effect.kind == "script.save" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        match handle_scripts_save(&state.db, &params).await {
+            Ok(val) => ("succeeded", Some(val.to_string()), None),
+            Err((_, _, msg)) => ("failed", None, Some(msg)),
+        }
+    } else if effect.kind == "script.delete" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        match handle_scripts_delete(&state.db, &params).await {
+            Ok(val) => ("succeeded", Some(val.to_string()), None),
+            Err((_, _, msg)) => ("failed", None, Some(msg)),
+        }
+    } else if effect.kind == "daemon.schedule_create" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        match handle_routines_upsert(&state.db, &params).await {
+            Ok(val) => ("succeeded", Some(val.to_string()), None),
+            Err((_, _, msg)) => ("failed", None, Some(msg)),
+        }
+    } else if effect.kind == "daemon.exec" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        let cmd_str = params.get("command").and_then(Value::as_str).unwrap_or("").trim();
+        if cmd_str.is_empty() {
+            return ("failed", None, Some("missing command".into()));
+        }
+        let timeout_secs = params
+            .get("timeout_secs")
+            .or_else(|| params.get("timeoutSecs"))
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 120);
+        let cwd = resolve_exec_cwd(params.get("cwd").and_then(Value::as_str));
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-lc")
+            .arg(cmd_str)
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        scrub_child_env(&mut cmd);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        match cmd.spawn() {
+            Ok(mut child) => match wait_child_bounded(&mut child, timeout_secs, 64 * 1024, 32 * 1024).await {
+                Ok(BoundedExecOutput::Finished { exit_code, stdout, stderr }) => {
+                    let res_val = json!({
+                        "status": if exit_code == 0 { "ok" } else { "error" },
+                        "exitCode": exit_code,
+                        "cwd": cwd.display().to_string(),
+                        "stdout": stdout.chars().take(6000).collect::<String>(),
+                        "stderr": stderr.chars().take(2000).collect::<String>(),
+                    });
+                    if exit_code == 0 {
+                        ("succeeded", Some(res_val.to_string()), None)
+                    } else {
+                        ("failed", Some(res_val.to_string()), Some(format!("exit_{exit_code}")))
+                    }
+                }
+                Ok(BoundedExecOutput::TimedOut) => ("failed", None, Some("command timed out".into())),
+                Err(e) => ("failed", None, Some(e.to_string())),
+            },
+            Err(e) => ("failed", None, Some(e.to_string())),
+        }
+    } else if effect.kind == "daemon.routine_run" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        let routine_id = params
+            .get("routine_id")
+            .or_else(|| params.get("routineId"))
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let routines = state.db.list_routines(false).await.unwrap_or_default();
+        if let Some(rt) = routines.into_iter().find(|r| r.routine_id == routine_id) {
+            let now = now_unix_millis();
+            let occ_id = crate::scheduler::deterministic_occurrence_id(&rt.routine_id, now);
+            let _ = state
+                .db
+                .ensure_occurrence(crate::db::ScheduledOccurrenceRow {
+                    occurrence_id: occ_id.clone(),
+                    routine_id: rt.routine_id.clone(),
+                    scheduled_for_ms: now,
+                    status: "pending".to_string(),
+                    started_at: None,
+                    finished_at: None,
+                    last_error: None,
+                    summary: None,
+                    raw_output: None,
+                })
+                .await;
+            match state.scheduler.execute_occurrence(&rt, &occ_id).await {
+                Ok(crate::scheduler::StepExecutionOutcome::Completed { final_output }) => (
+                    "succeeded",
+                    Some(json!({ "status": "ok", "occurrenceId": occ_id, "output": final_output.chars().take(4000).collect::<String>() }).to_string()),
+                    None,
+                ),
+                Ok(crate::scheduler::StepExecutionOutcome::AwaitingApproval { effect_id, step_index }) => (
+                    "succeeded",
+                    Some(json!({ "status": "awaiting_approval", "occurrenceId": occ_id, "effectId": effect_id, "stepIndex": step_index }).to_string()),
+                    None,
+                ),
+                Err(e) => ("failed", None, Some(e.to_string())),
+            }
+        } else {
+            ("failed", None, Some(format!("unknown routine '{routine_id}'")))
+        }
     } else if effect.kind == "webhook" {
         (
             "succeeded",
@@ -4457,23 +4670,46 @@ async fn wait_for_ws_auth(
     Err("connection closed before auth".to_string())
 }
 
+pub(crate) fn resolve_exec_cwd(requested: Option<&str>) -> std::path::PathBuf {
+    let root = default_workspace_root();
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return root;
+    };
+    let cand = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    if cand.is_dir() {
+        cand
+    } else {
+        root
+    }
+}
+
+fn required_str_any<'a>(
+    params: &'a Value,
+    keys: &[&str],
+) -> Result<&'a str, (StatusCode, &'static str, String)> {
+    for key in keys {
+        if let Some(s) = params.get(*key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            return Ok(s);
+        }
+    }
+    let primary = keys.first().copied().unwrap_or("field");
+    Err((
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        format!("missing required field '{primary}'"),
+    ))
+}
+
 fn required_str<'a>(
     params: &'a Value,
     snake: &str,
     camel: &str,
 ) -> Result<&'a str, (StatusCode, &'static str, String)> {
-    params
-        .get(snake)
-        .or_else(|| params.get(camel))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                format!("missing required field '{snake}'"),
-            )
-        })
+    required_str_any(params, &[snake, camel])
 }
 
 fn map_mcp_err(err: McpSupervisorError) -> (StatusCode, &'static str, String) {

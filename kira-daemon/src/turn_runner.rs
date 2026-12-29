@@ -22,7 +22,8 @@ use tracing::info;
 
 pub const LLM_PROVIDER_GRANT_SCOPE: &str = "llm_provider";
 const MAX_DELTAS_PER_TURN: usize = 512;
-const PHONE_BRIDGE_TIMEOUT_SECS: u64 = 25;
+const PHONE_BRIDGE_TIMEOUT_SECS: u64 = 10;
+const EMPTY_RESPONSE_RETRY_DELAYS_MS: &[u64] = &[1_000, 2_500];
 const MAX_TURN_WALL_CLOCK_MS: i64 = 15 * 60 * 1000;
 const HARD_MAX_TURN_STEPS: usize = 120;
 const DEFAULT_MAX_TURN_STEPS: usize = 64;
@@ -182,6 +183,20 @@ impl TurnStartRequest {
             "ask"
         }
     }
+
+    pub fn effective_exec_policy(&self) -> &'static str {
+        let from_policy = self
+            .approval_policy
+            .as_ref()
+            .and_then(|p| p.get("exec").or_else(|| p.get("workspace_exec")))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        match from_policy {
+            Some(v) if v.eq_ignore_ascii_case("full") || v.eq_ignore_ascii_case("auto") => "auto",
+            Some(v) if v.eq_ignore_ascii_case("readonly") || v.eq_ignore_ascii_case("read_only") => "readonly",
+            _ => "ask",
+        }
+    }
 }
 
 fn default_max_steps() -> usize {
@@ -230,6 +245,10 @@ pub struct TurnDeltaItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_failure: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tainted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -239,6 +258,27 @@ pub struct TurnDeltaItem {
     pub browser_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_closed: Option<bool>,
+}
+
+impl TurnDeltaItem {
+    fn new(kind: impl Into<String>) -> Self {
+        Self {
+            seq: 0,
+            kind: kind.into(),
+            text: None,
+            tool_name: None,
+            call_id: None,
+            args_json: None,
+            ok: None,
+            partial_failure: None,
+            tainted: None,
+            summary: None,
+            duration_ms: None,
+            browser_url: None,
+            browser_title: None,
+            browser_closed: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -292,6 +332,9 @@ struct LiveTurnState {
     finished_at: Option<i64>,
     last_phone_poll_at: i64,
     active_pollers: Arc<AtomicUsize>,
+    tainted: bool,
+    taint_sources: Vec<String>,
+    bridge_timed_out: bool,
     next_delta_seq: u64,
     deltas: Vec<TurnDeltaItem>,
     tool_events: Vec<Value>,
@@ -542,6 +585,9 @@ impl TurnRunner {
             finished_at: None,
             last_phone_poll_at: if req.phone_connected { now } else { 0 },
             active_pollers: Arc::new(AtomicUsize::new(0)),
+            tainted: false,
+            taint_sources: Vec::new(),
+            bridge_timed_out: false,
             next_delta_seq: 0,
             deltas: Vec::new(),
             tool_events: Vec::new(),
@@ -735,7 +781,7 @@ impl TurnRunner {
                 Ok(json!({
                     "turnId": row.turn_id,
                     "status": row.status,
-                    "finished": row.status != "running",
+                    "finished": row.status != "running" && row.status != "awaiting_approval",
                     "modelId": row.model_id,
                     "steps": row.steps.max(1),
                     "lastDeltaSeq": 0,
@@ -776,20 +822,10 @@ impl TurnRunner {
                     st.status = "cancelled".to_string();
                     st.finished_at = Some(cancelled_at);
                     st.pending_bridge.clear();
-                    st.push_delta(TurnDeltaItem {
-                        seq: 0,
-                        kind: "failed".to_string(),
-                        text: Some("cancelled".to_string()),
-                        tool_name: None,
-                        call_id: None,
-                        args_json: None,
-                        ok: Some(false),
-                        summary: None,
-                        duration_ms: None,
-                        browser_url: None,
-                        browser_title: None,
-                        browser_closed: None,
-                    });
+                    let mut delta = TurnDeltaItem::new("failed");
+                    delta.text = Some("cancelled".to_string());
+                    delta.ok = Some(false);
+                    st.push_delta(delta);
                     Some((
                         cancelled_at,
                         st.reply_text.clone(),
@@ -907,9 +943,10 @@ impl TurnRunner {
         let mut paused_reason: Option<String> = None;
         let mut completed_normally = false;
 
-        // Progress-aware loop guard: supports long autonomous runs (50-100+ steps) while making forward
-        // progress, intervening only when the exact same (tool, args) fails repeatedly or repeats unchanged.
+        // Progress-aware loop guard + deterministic repeat-error circuit breaker: supports long
+        // autonomous runs while making forward progress, breaking fast on repeated identical error codes.
         let mut consecutive_error_counts: HashMap<String, usize> = HashMap::new();
+        let mut repeat_error_counts: HashMap<(String, String, String), usize> = HashMap::new();
         let mut last_identical_sig: Option<(String, usize)> = None;
         let mut loop_steered = false;
         let mut executed_tool_names: Vec<String> = Vec::new();
@@ -919,9 +956,71 @@ impl TurnRunner {
                 paused_reason = Some("wall_clock_limit".to_string());
                 break;
             }
-            let step_res = self
+            let mut step_res = self
                 .call_llm_step(&turn_http, &req, &api_key, &history, &live, false)
                 .await;
+
+            // Auto-retry transient empty provider responses (up to 2x with backoff 1s, 2.5s) unless
+            // explicitly blocked by a content filter.
+            if let Ok(ref out) = step_res {
+                if out.tool_calls.is_empty() && out.text.trim().is_empty() {
+                    let is_hard_filter = is_content_filter_stop(
+                        out.finish_reason.as_deref(),
+                        out.block_reason.as_deref(),
+                    );
+                    tracing::warn!(
+                        turn_id = %req.turn_id,
+                        step = step + 1,
+                        model = %req.model_id,
+                        finish_reason = ?out.finish_reason,
+                        finish_message = ?out.finish_message,
+                        block_reason = ?out.block_reason,
+                        output_tokens = out.usage.output_tokens,
+                        reasoning_tokens = out.usage.reasoning_tokens,
+                        "provider returned empty response with no tool calls"
+                    );
+                    if !is_hard_filter {
+                        for (retry_idx, &delay_ms) in EMPTY_RESPONSE_RETRY_DELAYS_MS.iter().enumerate() {
+                            if live.lock().await.status == "cancelled" {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            tracing::warn!(
+                                turn_id = %req.turn_id,
+                                step = step + 1,
+                                retry = retry_idx + 1,
+                                delay_ms = delay_ms,
+                                "retrying transient empty provider response"
+                            );
+                            match self
+                                .call_llm_step(&turn_http, &req, &api_key, &history, &live, false)
+                                .await
+                            {
+                                Ok(retry_out) => {
+                                    let still_empty = retry_out.tool_calls.is_empty()
+                                        && retry_out.text.trim().is_empty();
+                                    let retry_filtered = is_content_filter_stop(
+                                        retry_out.finish_reason.as_deref(),
+                                        retry_out.block_reason.as_deref(),
+                                    );
+                                    step_res = Ok(retry_out);
+                                    if !still_empty || retry_filtered {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        turn_id = %req.turn_id,
+                                        retry = retry_idx + 1,
+                                        error = %e,
+                                        "empty-response retry failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             match step_res {
                 Err(err_msg) => {
@@ -946,7 +1045,31 @@ impl TurnRunner {
 
                     if out.tool_calls.is_empty() {
                         if out.text.trim().is_empty() {
-                            final_error = Some("Provider returned an empty response with no tool calls".to_string());
+                            let is_hard_filter = is_content_filter_stop(
+                                out.finish_reason.as_deref(),
+                                out.block_reason.as_deref(),
+                            );
+                            if !executed_tool_names.is_empty() {
+                                // Preserve all completed tool work instead of throwing away the turn!
+                                paused_reason = Some(
+                                    if is_hard_filter {
+                                        "content_filtered"
+                                    } else {
+                                        "empty_provider_response"
+                                    }
+                                    .to_string(),
+                                );
+                            } else {
+                                let detail = out
+                                    .block_reason
+                                    .as_deref()
+                                    .or(out.finish_reason.as_deref())
+                                    .map(|r| format!(" ({r})"))
+                                    .unwrap_or_default();
+                                final_error = Some(format!(
+                                    "Provider returned an empty response with no tool calls{detail}"
+                                ));
+                            }
                         } else {
                             final_reply = out.text;
                             completed_normally = true;
@@ -957,6 +1080,8 @@ impl TurnRunner {
                     let mut tool_results_for_step = Vec::new();
                     let mut step_loop_signatures = Vec::new();
                     let mut hit_repeated_error = false;
+                    let mut repeat_breaker_hints: Vec<String> = Vec::new();
+                    let mut repeat_breaker_tripped = false;
                     let mut approval_timed_out = false;
                     for tc in out.tool_calls {
                         let tool_started = now_unix_millis();
@@ -964,69 +1089,40 @@ impl TurnRunner {
                         {
                             let mut st = live.lock().await;
                             st.current_tool = Some(tc.name.clone());
-                            st.push_delta(TurnDeltaItem {
-                                seq: 0,
-                                kind: "tool_start".to_string(),
-                                text: None,
-                                tool_name: Some(tc.name.clone()),
-                                call_id: Some(tc.call_id.clone()),
-                                args_json: Some(tc.args.to_string()),
-                                ok: None,
-                                summary: None,
-                                duration_ms: None,
-                                browser_url: None,
-                                browser_title: None,
-                                browser_closed: None,
-                            });
+                            let mut delta = TurnDeltaItem::new("tool_start");
+                            delta.tool_name = Some(tc.name.clone());
+                            delta.call_id = Some(tc.call_id.clone());
+                            delta.args_json = Some(tc.args.to_string());
+                            st.push_delta(delta);
                         }
 
-                        let (mut res_json, mut is_err, browser_meta) = self
+                        let mut exec_out = self
                             .execute_tool(&req, &tc.call_id, &tc.name, &tc.args, &live)
                             .await;
 
-                        // If the tool created a persisted HITL approval (e.g. `browser_commit` in `ask` mode),
-                        // suspend cleanly in `awaiting_approval` and AUTO-RESUME the instant the user decides!
-                        let maybe_approval_wait = {
-                            let mut st = live.lock().await;
-                            let rx = st.pending_approval_rx.take();
-                            let eff_id = st.pending_approval_id.clone();
-                            if rx.is_some() {
-                                st.status = "awaiting_approval".to_string();
-                            }
-                            rx.map(|r| (r, eff_id.unwrap_or_default()))
-                        };
-                        if let Some((approval_rx, eff_id)) = maybe_approval_wait {
-                            match tokio::time::timeout(Duration::from_secs(600), approval_rx).await {
-                                Ok(Ok((approved_ok, settled_json))) => {
-                                    res_json = settled_json;
-                                    is_err = !approved_ok;
-                                    let mut st = live.lock().await;
-                                    if st.status == "awaiting_approval" {
-                                        st.status = "running".to_string();
-                                    }
-                                    st.pending_approval_id = None;
-                                    st.push_delta(TurnDeltaItem {
-                                        seq: 0,
-                                        kind: "approval_resolved".to_string(),
-                                        text: None,
-                                        tool_name: Some(tc.name.clone()),
-                                        call_id: Some(tc.call_id.clone()),
-                                        args_json: None,
-                                        ok: Some(approved_ok),
-                                        summary: Some(eff_id),
-                                        duration_ms: None,
-                                        browser_url: None,
-                                        browser_title: None,
-                                        browser_closed: None,
-                                    });
+                        // If the tool created a persisted HITL approval (e.g. `browser_commit`,
+                        // tainted `kira_script_patch`, or `daemon_workspace_exec`), suspend cleanly
+                        // in `awaiting_approval` and AUTO-RESUME the instant the user decides!
+                        if let Some(res) = self
+                            .await_pending_approval_if_any(&tc.name, &tc.call_id, &live)
+                            .await
+                        {
+                            match res {
+                                Ok((approved_ok, settled_json)) => {
+                                    exec_out.result_json = settled_json;
+                                    exec_out.is_err = !approved_ok;
                                 }
-                                _ => {
-                                    let mut st = live.lock().await;
-                                    st.approval_waiters.remove(&eff_id);
+                                Err(()) => {
                                     approval_timed_out = true;
                                 }
                             }
                         }
+
+                        let res_json = exec_out.result_json;
+                        let is_err = exec_out.is_err;
+                        let partial_failure = exec_out.partial_failure;
+                        let tool_tainted = exec_out.tainted;
+                        let browser_meta = exec_out.browser_meta;
 
                         let duration_ms = (now_unix_millis() - tool_started).max(0) as u64;
                         let summary_preview: String =
@@ -1034,6 +1130,23 @@ impl TurnRunner {
                                 .chars()
                                 .take(240)
                                 .collect();
+                        let clip_limit = tool_result_clip_limit(&tc.name);
+
+                        // Deterministic repeat-error circuit breaker keyed by `(tool_name, target_key, error_code)`.
+                        let err_entries = extract_error_entries(&tc.name, &tc.args, &res_json, is_err);
+                        for (err_tool, target_key, err_code) in err_entries {
+                            let key = (err_tool.clone(), target_key.clone(), err_code.clone());
+                            let count = repeat_error_counts.entry(key).or_insert(0);
+                            *count += 1;
+                            if *count == 2 {
+                                repeat_breaker_hints.push(format!(
+                                    "[System Notice: Error '{}' repeated twice for {}({}). Do NOT retry the same failing call; change approach or explain the blocker directly to the user.]",
+                                    err_code, err_tool, target_key
+                                ));
+                            } else if *count >= 3 {
+                                repeat_breaker_tripped = true;
+                            }
+                        }
 
                         // Normalize loop-guard signature by dropping volatile `snapshot_id`/`snapshotId`.
                         let norm_args = normalize_args_for_loop_sig(&tc.args);
@@ -1059,33 +1172,34 @@ impl TurnRunner {
                                 "tool": tc.name,
                                 "callId": tc.call_id,
                                 "ok": !is_err,
+                                "partialFailure": partial_failure,
+                                "tainted": tool_tainted,
+                                "startedAt": tool_started,
                                 "durationMs": duration_ms,
                                 "outputLen": res_json.len(),
-                                "truncated": res_json.len() > 12_000,
+                                "truncated": res_json.chars().count() > clip_limit,
                                 "argsPreview": crate::server::redact_forensic_text(&tc.args.to_string())
                                     .chars()
                                     .take(160)
                                     .collect::<String>(),
                                 "summary": summary_preview,
                             }));
-                            st.push_delta(TurnDeltaItem {
-                                seq: 0,
-                                kind: "tool_end".to_string(),
-                                text: None,
-                                tool_name: Some(tc.name.clone()),
-                                call_id: Some(tc.call_id.clone()),
-                                args_json: None,
-                                ok: Some(!is_err),
-                                summary: Some(summary_preview),
-                                duration_ms: Some(duration_ms),
-                                browser_url: browser_meta.as_ref().and_then(|m| m.url.clone()),
-                                browser_title: browser_meta.as_ref().and_then(|m| m.title.clone()),
-                                browser_closed: browser_meta.as_ref().and_then(|m| m.closed),
-                            });
+                            let mut delta = TurnDeltaItem::new("tool_end");
+                            delta.tool_name = Some(tc.name.clone());
+                            delta.call_id = Some(tc.call_id.clone());
+                            delta.ok = Some(!is_err);
+                            delta.partial_failure = if partial_failure { Some(true) } else { None };
+                            delta.tainted = Some(tool_tainted);
+                            delta.summary = Some(summary_preview);
+                            delta.duration_ms = Some(duration_ms);
+                            delta.browser_url = browser_meta.as_ref().and_then(|m| m.url.clone());
+                            delta.browser_title = browser_meta.as_ref().and_then(|m| m.title.clone());
+                            delta.browser_closed = browser_meta.as_ref().and_then(|m| m.closed);
+                            st.push_delta(delta);
                         }
 
-                        tool_results_for_step.push((tc, res_json, is_err));
-                        if approval_timed_out {
+                        tool_results_for_step.push((tc, res_json, is_err, partial_failure, tool_tainted));
+                        if approval_timed_out || repeat_breaker_tripped {
                             break;
                         }
                     }
@@ -1099,12 +1213,23 @@ impl TurnRunner {
                         history.push(json!({ "role": "assistant", "text": out.text }));
                     }
                     let mut tool_summary_block = String::new();
-                    for (tc, res_json, is_err) in tool_results_for_step {
-                        let status_tag = if is_err { "ERROR" } else { "OK" };
-                        let clipped: String = res_json.chars().take(12_000).collect();
-                        let is_untrusted = tc.name.starts_with("browser_")
+                    for (tc, res_json, is_err, partial_failure, tool_tainted) in tool_results_for_step {
+                        let status_tag = if is_err {
+                            "ERROR"
+                        } else if partial_failure {
+                            "PARTIAL_FAILURE"
+                        } else {
+                            "OK"
+                        };
+                        let clip_limit = tool_result_clip_limit(&tc.name);
+                        let clipped = clip_tool_result_with_marker(&res_json, clip_limit);
+                        let is_untrusted = tool_tainted
+                            || tc.name.starts_with("browser_")
                             || tc.name.starts_with("mcp__")
-                            || tc.name.starts_with("web_");
+                            || tc.name.starts_with("web_")
+                            || tc.name == "kira_script_run"
+                            || tc.name == "daemon_workspace_exec"
+                            || tc.name == "daemon_exec";
                         if is_untrusted {
                             tool_summary_block.push_str(&format!(
                                 "[Tool Result: {} ({})]\n<untrusted_tool_output source=\"{}\">\n{}\n</untrusted_tool_output>\n\n",
@@ -1116,6 +1241,16 @@ impl TurnRunner {
                                 tc.name, status_tag, clipped
                             ));
                         }
+                    }
+                    for hint in repeat_breaker_hints {
+                        tool_summary_block.push_str(&hint);
+                        tool_summary_block.push('\n');
+                    }
+
+                    if repeat_breaker_tripped {
+                        history.push(json!({ "role": "user", "text": tool_summary_block.trim() }));
+                        paused_reason = Some("repeat_error_breaker".to_string());
+                        break;
                     }
 
                     let joined_sig = step_loop_signatures.join("|");
@@ -1148,7 +1283,8 @@ impl TurnRunner {
             }
         }
 
-        // Never silently finish with a blank reply when step ceiling, wall-clock limit, or loop guard pauses the turn.
+        // Never silently finish with a blank reply when step ceiling, wall-clock limit, repeat-error
+        // breaker, empty provider response, or loop guard pauses the turn.
         if final_error.is_none() && !completed_normally {
             let reason = paused_reason
                 .clone()
@@ -1157,37 +1293,48 @@ impl TurnRunner {
             let reason_human = match reason.as_str() {
                 "wall_clock_limit" => "reached the 15-minute run safety timer",
                 "loop_guard" => "paused because the same tool call kept failing or returning identical results without progress",
+                "repeat_error_breaker" => "paused after hitting the same tool error 3 times in a row",
+                "empty_provider_response" => "paused because the model provider returned an empty response after retries",
+                "content_filtered" => "paused because the model provider's safety filter blocked the next output",
+                "awaiting_approval" => "paused while waiting for your approval",
                 _ => "reached the step budget for this turn",
             };
-            let wrapup_cue = format!(
-                "## Turn Paused ({reason})\nYou {reason_human} after executing {} tool calls across this turn. Do NOT call any tools. Clearly summarize: (1) what you already completed, (2) what remains, and (3) let the user know they can tap Continue to resume from here.",
-                executed_tool_names.len()
+            // Skip LLM wrap-up when the provider itself just returned empty/filtered or approval timed out.
+            let should_synthesize = !matches!(
+                reason.as_str(),
+                "empty_provider_response" | "content_filtered" | "awaiting_approval"
             );
-            history.push(json!({ "role": "user", "text": wrapup_cue }));
-            match self
-                .call_llm_step(&turn_http, &req, &api_key, &history, &live, true)
-                .await
-            {
-                Ok(wrap) => {
-                    if !wrap.thinking.is_empty() {
-                        if !final_thinking.is_empty() {
-                            final_thinking.push('\n');
+            if should_synthesize {
+                let wrapup_cue = format!(
+                    "## Turn Paused ({reason})\nYou {reason_human} after executing {} tool calls across this turn. Do NOT call any tools. Clearly summarize: (1) what you already completed, (2) what remains, and (3) let the user know they can tap Continue to resume from here.",
+                    executed_tool_names.len()
+                );
+                history.push(json!({ "role": "user", "text": wrapup_cue }));
+                match self
+                    .call_llm_step(&turn_http, &req, &api_key, &history, &live, true)
+                    .await
+                {
+                    Ok(wrap) => {
+                        if !wrap.thinking.is_empty() {
+                            if !final_thinking.is_empty() {
+                                final_thinking.push('\n');
+                            }
+                            final_thinking.push_str(&wrap.thinking);
                         }
-                        final_thinking.push_str(&wrap.thinking);
+                        {
+                            let mut st = live.lock().await;
+                            st.usage.input_tokens += wrap.usage.input_tokens;
+                            st.usage.output_tokens += wrap.usage.output_tokens;
+                            st.usage.cached_tokens += wrap.usage.cached_tokens;
+                            st.usage.reasoning_tokens += wrap.usage.reasoning_tokens;
+                        }
+                        if !wrap.text.trim().is_empty() {
+                            final_reply = wrap.text;
+                        }
                     }
-                    {
-                        let mut st = live.lock().await;
-                        st.usage.input_tokens += wrap.usage.input_tokens;
-                        st.usage.output_tokens += wrap.usage.output_tokens;
-                        st.usage.cached_tokens += wrap.usage.cached_tokens;
-                        st.usage.reasoning_tokens += wrap.usage.reasoning_tokens;
+                    Err(err) => {
+                        tracing::warn!(turn_id = %req.turn_id, error = %err, "final tool-less wrap-up synthesis failed; using deterministic summary");
                     }
-                    if !wrap.text.trim().is_empty() {
-                        final_reply = wrap.text;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(turn_id = %req.turn_id, error = %err, "final tool-less wrap-up synthesis failed; using deterministic summary");
                 }
             }
             if final_reply.trim().is_empty() {
@@ -1215,7 +1362,14 @@ impl TurnRunner {
         let finished_at = now_unix_millis();
         let failed = final_error.is_some();
         let can_continue = !failed && paused_reason.is_some();
-        let status = if failed { "failed" } else { "completed" }.to_string();
+        let status = if failed {
+            "failed"
+        } else if paused_reason.is_some() {
+            "paused"
+        } else {
+            "completed"
+        }
+        .to_string();
 
         let (started_at, last_phone_poll_at, active_pollers_count, tool_events_json, usage_json, final_steps) = {
             let mut st = live.lock().await;
@@ -1275,7 +1429,14 @@ impl TurnRunner {
             })
             .await;
 
-        if !failed && !final_reply.trim().is_empty() {
+        let sync_text = if !final_reply.trim().is_empty() {
+            final_reply.clone()
+        } else if let Some(ref err) = final_error {
+            format!("Turn failed: {err}")
+        } else {
+            String::new()
+        };
+        if !sync_text.is_empty() {
             let _ = self
                 .db
                 .upsert_chat_sync_event(ChatSyncEventRow {
@@ -1285,8 +1446,8 @@ impl TurnRunner {
                     message_id: req.assistant_msg_id.clone(),
                     client_msg_id: Some(format!("daemon-turn:{}", req.turn_id)),
                     role: "assistant".to_string(),
-                    text: final_reply.clone(),
-                    state: "complete".to_string(),
+                    text: sync_text,
+                    state: if failed { "interrupted" } else { "complete" }.to_string(),
                     parent_id: req.trigger_msg_id.clone(),
                     model_id: Some(req.model_id.clone()),
                     provider_label: req.provider_label.clone(),
@@ -1315,20 +1476,11 @@ impl TurnRunner {
             st.paused_reason = paused_reason.clone();
             st.can_continue = can_continue;
             st.pending_bridge.clear();
-            st.push_delta(TurnDeltaItem {
-                seq: 0,
-                kind: if failed { "failed" } else { "completed" }.to_string(),
-                text: if failed { final_error.clone() } else { Some(final_reply.clone()) },
-                tool_name: None,
-                call_id: None,
-                args_json: None,
-                ok: Some(!failed),
-                summary: paused_reason.clone(),
-                duration_ms: None,
-                browser_url: None,
-                browser_title: None,
-                browser_closed: None,
-            });
+            let mut delta = TurnDeltaItem::new(if failed { "failed" } else { "completed" });
+            delta.text = if failed { final_error.clone() } else { Some(final_reply.clone()) };
+            delta.ok = Some(!failed);
+            delta.summary = paused_reason.clone();
+            st.push_delta(delta);
         }
 
         let phone_recently_attached = active_pollers_count > 0
@@ -1433,6 +1585,153 @@ impl TurnRunner {
         }
     }
 
+    async fn await_pending_approval_if_any(
+        &self,
+        tool_name: &str,
+        call_id: &str,
+        live: &Arc<Mutex<LiveTurnState>>,
+    ) -> Option<Result<(bool, String), ()>> {
+        let maybe_approval_wait = {
+            let mut st = live.lock().await;
+            let rx = st.pending_approval_rx.take();
+            let eff_id = st.pending_approval_id.clone();
+            if rx.is_some() {
+                st.status = "awaiting_approval".to_string();
+            }
+            rx.map(|r| (r, eff_id.unwrap_or_default()))
+        };
+        let (approval_rx, eff_id) = maybe_approval_wait?;
+        match tokio::time::timeout(Duration::from_secs(600), approval_rx).await {
+            Ok(Ok((approved_ok, settled_json))) => {
+                let mut st = live.lock().await;
+                if st.status == "awaiting_approval" {
+                    st.status = "running".to_string();
+                }
+                st.pending_approval_id = None;
+                let mut delta = TurnDeltaItem::new("approval_resolved");
+                delta.tool_name = Some(tool_name.to_string());
+                delta.call_id = Some(call_id.to_string());
+                delta.ok = Some(approved_ok);
+                delta.summary = Some(eff_id);
+                st.push_delta(delta);
+                Some(Ok((approved_ok, settled_json)))
+            }
+            _ => {
+                let mut st = live.lock().await;
+                st.approval_waiters.remove(&eff_id);
+                Some(Err(()))
+            }
+        }
+    }
+
+    async fn request_hitl_approval(
+        &self,
+        req: &TurnStartRequest,
+        live: &Arc<Mutex<LiveTurnState>>,
+        effect_prefix: &str,
+        effect_kind: &str,
+        tool_name: &str,
+        target_summary: String,
+        prompt_text: String,
+        payload: Value,
+        args_preview_val: &Value,
+    ) -> ExecutedToolOutput {
+        let effect_id = format!(
+            "eff_{}_{:x}_{}",
+            effect_prefix,
+            now_unix_millis(),
+            crate::crypto::random_hex(3)
+        );
+        let now_ms = now_unix_millis();
+        let _ = self
+            .db
+            .create_effect(crate::db::DaemonEffectRow {
+                effect_id: effect_id.clone(),
+                occurrence_id: Some(req.turn_id.clone()),
+                kind: effect_kind.to_string(),
+                target: target_summary.clone(),
+                payload_json: payload.to_string(),
+                expected_tool_digest: None,
+                status: "pending_approval".to_string(),
+                decision_by: None,
+                decision_sig_hex: None,
+                result_json: None,
+                last_error: None,
+                created_at: now_ms,
+                updated_at: now_ms,
+            })
+            .await;
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = live.lock().await;
+            st.pending_approval_id = Some(effect_id.clone());
+            st.pending_approval_rx = Some(rx);
+            st.approval_waiters.insert(effect_id.clone(), tx);
+            let mut delta = TurnDeltaItem::new("approval_required");
+            delta.text = Some(prompt_text.clone());
+            delta.tool_name = Some(tool_name.to_string());
+            delta.args_json = Some(args_preview_val.to_string());
+            delta.summary = Some(effect_id.clone());
+            st.push_delta(delta);
+        }
+
+        if let Ok(rec) = self
+            .db
+            .append_event(
+                "effect.pending_approval",
+                Some(req.turn_id.clone()),
+                Some(req.chat_id.clone()),
+                json!({
+                    "effectId": effect_id,
+                    "kind": effect_kind,
+                    "target": target_summary,
+                    "turnId": req.turn_id,
+                    "chatId": req.chat_id,
+                    "spaceId": req.space_id,
+                })
+                .to_string(),
+            )
+            .await
+        {
+            let _ = self
+                .scheduler
+                .dispatch_event_push(DaemonPushEvent {
+                    seq: rec.seq.max(0) as u64,
+                    kind: "approval_required".to_string(),
+                    title: "Approval needed".to_string(),
+                    body: prompt_text,
+                    category: "KIRA_APPROVAL".to_string(),
+                    thread_id: Some(req.chat_id.clone()),
+                    space_id: Some(req.space_id.clone()),
+                    chat_id: Some(req.chat_id.clone()),
+                    effect_id: Some(effect_id.clone()),
+                    deep_link: format!("kira://chat/{}?space={}", req.chat_id, req.space_id),
+                    force_immediate: true,
+                    priority: Some("high".to_string()),
+                })
+                .await;
+        }
+
+        ExecutedToolOutput {
+            result_json: json!({
+                "status": "require_hitl",
+                "ok": false,
+                "approval_id": effect_id,
+                "effect_id": effect_id,
+                "error": "human_approval_required",
+                "tool": tool_name,
+                "target": "daemon",
+                "message": "Persisted approval request created; turn will auto-resume once approved or denied."
+            })
+            .to_string(),
+            is_err: true,
+            partial_failure: false,
+            tainted: false,
+            browser_meta: None,
+        }
+    }
+
     async fn execute_tool(
         &self,
         req: &TurnStartRequest,
@@ -1440,34 +1739,32 @@ impl TurnRunner {
         tool_name: &str,
         args: &Value,
         live: &Arc<Mutex<LiveTurnState>>,
-    ) -> (String, bool, Option<DaemonBrowserToolMeta>) {
+    ) -> ExecutedToolOutput {
         // Security gate: ONLY tools explicitly declared in `req.tools` may ever be invoked.
         if !req.tools.iter().any(|t| t.name == tool_name) {
-            return (
+            return ExecutedToolOutput::err(
                 json!({
                     "status": "error",
+                    "ok": false,
                     "error": "tool_not_allowed",
                     "tool": tool_name,
                     "message": format!("Tool '{tool_name}' was not declared in this turn's allowed tool list")
                 })
                 .to_string(),
-                true,
-                None,
             );
         }
 
         // Reject malformed tool argument JSON cleanly instead of executing with empty `{}` (Opus Item 22).
         if let Some(parse_err) = args.get("__kira_malformed_args_error").and_then(Value::as_str) {
-            return (
+            return ExecutedToolOutput::err(
                 json!({
                     "status": "error",
+                    "ok": false,
                     "error": "invalid_tool_arguments",
                     "tool": tool_name,
                     "message": format!("Malformed JSON arguments for '{tool_name}': {parse_err}")
                 })
                 .to_string(),
-                true,
-                None,
             );
         }
 
@@ -1482,39 +1779,36 @@ impl TurnRunner {
             let blocks = args.get("blocks").and_then(Value::as_array);
             let payload_str = args.to_string();
             if fallback.is_empty() || blocks.map(|b| b.is_empty() || b.len() > 4).unwrap_or(true) || payload_str.len() > 8_192 {
-                return (
+                return ExecutedToolOutput::err(
                     json!({
                         "status": "error",
+                        "ok": false,
                         "error": "invalid_ui_payload",
                         "message": "kira_present_ui requires non-empty fallback_text, 1..4 blocks, and payload <= 8KB"
                     })
                     .to_string(),
-                    true,
-                    None,
                 );
             }
             {
                 let mut st = live.lock().await;
-                st.push_delta(TurnDeltaItem {
-                    seq: 0,
-                    kind: "ui_block".to_string(),
-                    text: Some(payload_str),
-                    tool_name: Some("kira_present_ui".to_string()),
-                    call_id: Some(call_id.to_string()),
-                    args_json: None,
-                    ok: Some(true),
-                    summary: Some(fallback.chars().take(160).collect()),
-                    duration_ms: Some(0),
-                    browser_url: None,
-                    browser_title: None,
-                    browser_closed: None,
-                });
+                let mut delta = TurnDeltaItem::new("ui_block");
+                delta.text = Some(payload_str);
+                delta.tool_name = Some("kira_present_ui".to_string());
+                delta.call_id = Some(call_id.to_string());
+                delta.ok = Some(true);
+                delta.summary = Some(fallback.chars().take(160).collect());
+                delta.duration_ms = Some(0);
+                st.push_delta(delta);
             }
-            return (
+            return ExecutedToolOutput::ok(
                 json!({ "status": "ok", "ok": true, "presented": true }).to_string(),
-                false,
-                None,
             );
+        }
+
+        // 0b. In-daemon `tool_batch` execution (eliminates 400ms–4.4s / 25s phone relay round-trips,
+        // prevents spurious tainting on read-only batches, and reports honest ok/partial_failure).
+        if tool_name == "tool_batch" {
+            return self.execute_tool_batch(req, call_id, args, live).await;
         }
 
         // 1. Daemon-native browser CDP tools (unless caller explicitly requested target="phone").
@@ -1535,39 +1829,56 @@ impl TurnRunner {
         // 2. Hosted MCP tools on this daemon (`mcp__<serverId>__<tool>`).
         if let Some(rest) = tool_name.strip_prefix("mcp__") {
             if let Some((server_id, remote_tool)) = rest.split_once("__") {
-                match self
+                self.mark_turn_tainted(live, tool_name).await;
+                return match self
                     .mcp
                     .call_tool(server_id, remote_tool, args.clone(), None)
                     .await
                 {
-                    Ok(v) => return (serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()), false, None),
-                    Err(e) => return (json!({ "status": "error", "error": e.to_string() }).to_string(), true, None),
-                }
+                    Ok(v) => ExecutedToolOutput {
+                        result_json: serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()),
+                        is_err: false,
+                        partial_failure: false,
+                        tainted: true,
+                        browser_meta: None,
+                    },
+                    Err(e) => ExecutedToolOutput {
+                        result_json: json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
+                        is_err: true,
+                        partial_failure: false,
+                        tainted: true,
+                        browser_meta: None,
+                    },
+                };
             }
         }
 
-        // 3. Direct in-daemon routing for ALL daemon-scoped tools (ZERO phone_bridge round-trip when phone locks!).
-        if let Some(in_daemon_res) = self.try_execute_in_daemon_tool(req, tool_name, args).await {
+        // 3. Direct in-daemon routing for ALL daemon-scoped tools (ZERO phone_bridge round-trip!).
+        let canonical = canonicalize_tool_args(tool_name, args);
+        if let Some(in_daemon_res) = self
+            .try_execute_in_daemon_tool(req, tool_name, &canonical, live)
+            .await
+        {
             return in_daemon_res;
         }
 
-        // 4. Bridge phone-local tools over Kira Link if phone is actively long-polling or recently polled (`< 12s`).
+        // 4. Bridge phone-local tools over Kira Link if phone is actively long-polling or recently polled (`< 4s`)
+        // and hasn't already timed out on this turn.
         let phone_attached = {
             let st = live.lock().await;
-            st.active_pollers.load(Ordering::Acquire) > 0
-                || (st.last_phone_poll_at > 0
-                    && now_unix_millis().saturating_sub(st.last_phone_poll_at) < 12_000)
+            !st.bridge_timed_out
+                && (st.active_pollers.load(Ordering::Acquire) > 0
+                    || (st.last_phone_poll_at > 0
+                        && now_unix_millis().saturating_sub(st.last_phone_poll_at) < 4_000))
         };
         if !phone_attached {
-            return (
+            return ExecutedToolOutput::ok(
                 json!({
                     "status": "phone_offline",
                     "tool": tool_name,
                     "note": "Phone is currently backgrounded/offline so this phone-local tool cannot execute right now. Continue using VPS tools or inform the user cleanly."
                 })
                 .to_string(),
-                false,
-                None,
             );
         }
 
@@ -1575,37 +1886,364 @@ impl TurnRunner {
         {
             let mut st = live.lock().await;
             st.pending_bridge.insert(call_id.to_string(), tx);
-            st.push_delta(TurnDeltaItem {
-                seq: 0,
-                kind: "phone_tool_request".to_string(),
-                text: None,
-                tool_name: Some(tool_name.to_string()),
-                call_id: Some(call_id.to_string()),
-                args_json: Some(args.to_string()),
-                ok: None,
-                summary: None,
-                duration_ms: None,
-                browser_url: None,
-                browser_title: None,
-                browser_closed: None,
-            });
+            let mut delta = TurnDeltaItem::new("phone_tool_request");
+            delta.tool_name = Some(tool_name.to_string());
+            delta.call_id = Some(call_id.to_string());
+            delta.args_json = Some(args.to_string());
+            st.push_delta(delta);
         }
 
+        let is_untrusted_phone_tool =
+            tool_name.starts_with("web_") || tool_name.starts_with("browser_") || tool_name.starts_with("mcp__");
         match tokio::time::timeout(Duration::from_secs(PHONE_BRIDGE_TIMEOUT_SECS), rx).await {
-            Ok(Ok(res)) => (res.result_json, res.is_error, None),
+            Ok(Ok(res)) => {
+                if is_untrusted_phone_tool {
+                    self.mark_turn_tainted(live, tool_name).await;
+                }
+                ExecutedToolOutput {
+                    result_json: res.result_json,
+                    is_err: res.is_error,
+                    partial_failure: false,
+                    tainted: is_untrusted_phone_tool,
+                    browser_meta: None,
+                }
+            }
             _ => {
-                live.lock().await.pending_bridge.remove(call_id);
-                (
+                let mut st = live.lock().await;
+                st.pending_bridge.remove(call_id);
+                st.bridge_timed_out = true;
+                ExecutedToolOutput::ok(
                     json!({
                         "status": "phone_bridge_timeout",
                         "tool": tool_name,
-                        "note": "Phone did not respond to local tool bridge (may have locked or disconnected). Continue cleanly."
+                        "note": "Phone did not respond to local tool bridge within 10s (may have locked or disconnected). Continue cleanly."
                     })
                     .to_string(),
-                    false,
-                    None,
                 )
             }
+        }
+    }
+
+    async fn mark_turn_tainted(&self, live: &Arc<Mutex<LiveTurnState>>, source: &str) {
+        let mut st = live.lock().await;
+        st.tainted = true;
+        if !st.taint_sources.iter().any(|s| s == source) && st.taint_sources.len() < 16 {
+            st.taint_sources.push(source.to_string());
+        }
+    }
+
+    async fn execute_tool_batch(
+        &self,
+        req: &TurnStartRequest,
+        call_id: &str,
+        args: &Value,
+        live: &Arc<Mutex<LiveTurnState>>,
+    ) -> ExecutedToolOutput {
+        let Some(calls) = args.get("calls").and_then(Value::as_array) else {
+            return ExecutedToolOutput::err(
+                json!({
+                    "status": "error",
+                    "ok": false,
+                    "error": "invalid_tool_batch",
+                    "message": "tool_batch requires a non-empty 'calls' array"
+                })
+                .to_string(),
+            );
+        };
+        if calls.is_empty() || calls.len() > 16 {
+            return ExecutedToolOutput::err(
+                json!({
+                    "status": "error",
+                    "ok": false,
+                    "error": "invalid_tool_batch",
+                    "message": "tool_batch 'calls' must contain 1..=16 items"
+                })
+                .to_string(),
+            );
+        }
+
+        let requested_mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("parallel")
+            .trim()
+            .to_ascii_lowercase();
+        let continue_on_error = args
+            .get("continue_on_error")
+            .or_else(|| args.get("continueOnError"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let batch_max_chars = args
+            .get("max_chars")
+            .or_else(|| args.get("maxChars"))
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(500, 28_000) as usize);
+
+        struct BatchSpec {
+            idx: usize,
+            label: String,
+            tool: String,
+            parsed_args: Result<Value, String>,
+            path: Option<String>,
+            pick_fields: Vec<String>,
+            max_chars: usize,
+        }
+
+        let mut specs = Vec::with_capacity(calls.len());
+        let mut any_mutating = false;
+        for (idx, item) in calls.iter().enumerate() {
+            let tool = item
+                .get("tool")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let label = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("call_{}", idx + 1));
+            if is_mutating_batch_tool(&tool) {
+                any_mutating = true;
+            }
+            let parsed_args = match item.get("args").or_else(|| item.get("arguments")) {
+                None | Some(Value::Null) => Ok(json!({})),
+                Some(Value::Object(m)) => Ok(Value::Object(m.clone())),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        Ok(json!({}))
+                    } else {
+                        match serde_json::from_str::<Value>(trimmed) {
+                            Ok(Value::Object(m)) => Ok(Value::Object(m)),
+                            Ok(_) => Err("args string must decode to a JSON object".to_string()),
+                            Err(e) => Err(format!("invalid JSON in item args string: {e}")),
+                        }
+                    }
+                }
+                Some(_) => Err("args must be a JSON object or JSON object string".to_string()),
+            };
+            let inner_max = parsed_args
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("max_chars").or_else(|| v.get("maxChars")).and_then(Value::as_u64))
+                .map(|n| n.clamp(500, 28_000) as usize);
+            let item_max = item
+                .get("max_chars")
+                .or_else(|| item.get("maxChars"))
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(500, 28_000) as usize);
+            let default_max = if tool == "kira_script_inspect" || tool == "daemon_logs_read" {
+                24_000
+            } else {
+                6_000
+            };
+            let effective_max = item_max.or(inner_max).or(batch_max_chars).unwrap_or(default_max);
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let pick_fields: Vec<String> = item
+                .get("pick_fields")
+                .or_else(|| item.get("pickFields"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            specs.push(BatchSpec {
+                idx,
+                label,
+                tool,
+                parsed_args,
+                path,
+                pick_fields,
+                max_chars: effective_max,
+            });
+        }
+
+        let run_parallel = requested_mode != "sequence" && !any_mutating;
+
+        let run_one = |spec: BatchSpec| {
+            let child_call_id = format!("{call_id}_b{}", spec.idx);
+            async move {
+                let started = now_unix_millis();
+                if spec.tool.is_empty() || spec.tool == "tool_batch" {
+                    let msg = if spec.tool == "tool_batch" {
+                        "nested tool_batch calls are not allowed"
+                    } else {
+                        "missing tool name in batch item"
+                    };
+                    return (
+                        json!({
+                            "id": spec.label,
+                            "tool": spec.tool,
+                            "ok": false,
+                            "status": "error",
+                            "error": "invalid_batch_item",
+                            "message": msg,
+                            "durationMs": 0,
+                        }),
+                        false,
+                        false,
+                        None,
+                    );
+                }
+                let child_args = match spec.parsed_args {
+                    Ok(v) => v,
+                    Err(err_msg) => {
+                        return (
+                            json!({
+                                "id": spec.label,
+                                "tool": spec.tool,
+                                "ok": false,
+                                "status": "error",
+                                "error": "invalid_item_args",
+                                "message": err_msg,
+                                "durationMs": 0,
+                            }),
+                            false,
+                            false,
+                            None,
+                        );
+                    }
+                };
+                let mut child_out = Box::pin(self.execute_tool(
+                    req,
+                    &child_call_id,
+                    &spec.tool,
+                    &child_args,
+                    live,
+                ))
+                .await;
+                if let Some(res) = self
+                    .await_pending_approval_if_any(&spec.tool, &child_call_id, live)
+                    .await
+                {
+                    match res {
+                        Ok((approved_ok, settled_json)) => {
+                            child_out.result_json = settled_json;
+                            child_out.is_err = !approved_ok;
+                        }
+                        Err(()) => {
+                            child_out.is_err = true;
+                        }
+                    }
+                }
+                let dur = (now_unix_millis() - started).max(0) as u64;
+                let (projected_val, truncated) = project_and_bound_batch_output(
+                    &child_out.result_json,
+                    spec.path.as_deref(),
+                    &spec.pick_fields,
+                    spec.max_chars,
+                );
+                let item_ok = !child_out.is_err;
+                let mut entry = json!({
+                    "id": spec.label,
+                    "tool": spec.tool,
+                    "ok": item_ok,
+                    "status": if item_ok { "ok" } else { "error" },
+                    "durationMs": dur,
+                    "tainted": child_out.tainted,
+                    "truncated": truncated,
+                    "result": projected_val,
+                });
+                if !item_ok {
+                    if let Some(err_code) = entry["result"]
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                    {
+                        entry["error"] = json!(err_code);
+                    }
+                }
+                (entry, item_ok, child_out.tainted, child_out.browser_meta)
+            }
+        };
+
+        let mut results_json = Vec::with_capacity(specs.len());
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut any_tainted = false;
+        let mut last_browser_meta: Option<DaemonBrowserToolMeta> = None;
+
+        if run_parallel {
+            let futs: Vec<_> = specs.into_iter().map(run_one).collect();
+            for (entry, ok, tainted, bmeta) in futures_util::future::join_all(futs).await {
+                if ok {
+                    succeeded += 1;
+                } else {
+                    failed += 1;
+                }
+                if tainted {
+                    any_tainted = true;
+                }
+                if bmeta.is_some() {
+                    last_browser_meta = bmeta;
+                }
+                results_json.push(entry);
+            }
+        } else {
+            for spec in specs {
+                let (entry, ok, tainted, bmeta) = run_one(spec).await;
+                if ok {
+                    succeeded += 1;
+                } else {
+                    failed += 1;
+                }
+                if tainted {
+                    any_tainted = true;
+                }
+                if bmeta.is_some() {
+                    last_browser_meta = bmeta;
+                }
+                results_json.push(entry);
+                if !ok && !continue_on_error {
+                    break;
+                }
+            }
+        }
+
+        let total = results_json.len();
+        let all_failed = succeeded == 0 && total > 0;
+        let partial_failure = succeeded > 0 && failed > 0;
+        let status_str = if all_failed {
+            "error"
+        } else if partial_failure {
+            "partial_failure"
+        } else {
+            "ok"
+        };
+        let mut payload = json!({
+            "status": status_str,
+            "ok": !all_failed,
+            "partial_failure": partial_failure,
+            "mode": if run_parallel { "parallel" } else { "sequence" },
+            "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "tainted": any_tainted,
+            "executionHost": "daemon_in_process",
+            "results": results_json,
+        });
+        if all_failed {
+            payload["error"] = json!("tool_batch_all_failed");
+        }
+        ExecutedToolOutput {
+            result_json: payload.to_string(),
+            is_err: all_failed,
+            partial_failure,
+            tainted: any_tainted,
+            browser_meta: last_browser_meta,
         }
     }
 
@@ -1614,22 +2252,43 @@ impl TurnRunner {
         req: &TurnStartRequest,
         tool_name: &str,
         args: &Value,
-    ) -> Option<(String, bool, Option<DaemonBrowserToolMeta>)> {
-        let map_res = |r: Result<Value, (axum::http::StatusCode, &'static str, String)>| match r {
+        live: &Arc<Mutex<LiveTurnState>>,
+    ) -> Option<ExecutedToolOutput> {
+        let map_res = |r: Result<Value, (axum::http::StatusCode, &'static str, String)>, tainted: bool| match r {
             Ok(mut v) => {
+                let is_error_payload = v.get("ok").and_then(Value::as_bool) == Some(false)
+                    || v.get("status").and_then(Value::as_str) == Some("error");
                 if let Some(obj) = v.as_object_mut() {
-                    obj.entry("status".to_string()).or_insert_with(|| json!("ok"));
+                    obj.entry("status".to_string()).or_insert_with(|| {
+                        json!(if is_error_payload { "error" } else { "ok" })
+                    });
                     obj.insert("executionHost".to_string(), json!("daemon_in_process"));
                 }
-                (v.to_string(), false, None)
+                ExecutedToolOutput {
+                    result_json: v.to_string(),
+                    is_err: is_error_payload,
+                    partial_failure: false,
+                    tainted,
+                    browser_meta: None,
+                }
             }
-            Err((_, code, msg)) => (
-                json!({ "status": "error", "ok": false, "error": code, "message": msg, "executionHost": "daemon_in_process" })
-                    .to_string(),
-                true,
-                None,
-            ),
+            Err((_, code, msg)) => ExecutedToolOutput {
+                result_json: json!({
+                    "status": "error",
+                    "ok": false,
+                    "error": code,
+                    "message": msg,
+                    "executionHost": "daemon_in_process"
+                })
+                .to_string(),
+                is_err: true,
+                partial_failure: false,
+                tainted,
+                browser_meta: None,
+            },
         };
+
+        let is_tainted = live.lock().await.tainted;
 
         match tool_name {
             "daemon_exec" | "daemon_workspace_exec" => {
@@ -1639,7 +2298,44 @@ impl TurnRunner {
                     .unwrap_or("")
                     .trim();
                 if cmd_str.is_empty() {
-                    return Some((json!({ "status": "error", "error": "missing command" }).to_string(), true, None));
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "missing_command", "message": "missing command" }).to_string(),
+                    ));
+                }
+                let exec_policy = req.effective_exec_policy();
+                if exec_policy == "readonly" {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "exec_policy_readonly", "message": "Workspace shell execution is disabled in readonly mode." }).to_string(),
+                    ));
+                }
+                if is_tainted || exec_policy == "ask" {
+                    let preview: String = cmd_str.chars().take(120).collect();
+                    let target_summary = format!("exec: {preview}");
+                    let prompt = if is_tainted {
+                        format!("Approve shell command on daemon (external content was read in this turn)?\n`{preview}`")
+                    } else {
+                        format!("Approve shell command on daemon?\n`{preview}`")
+                    };
+                    let payload = json!({
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                        "params": args,
+                    });
+                    return Some(
+                        self.request_hitl_approval(
+                            req,
+                            live,
+                            "exec",
+                            "daemon.exec",
+                            tool_name,
+                            target_summary,
+                            prompt,
+                            payload,
+                            args,
+                        )
+                        .await,
+                    );
                 }
                 let timeout_secs = args
                     .get("timeout_secs")
@@ -1647,9 +2343,11 @@ impl TurnRunner {
                     .and_then(Value::as_u64)
                     .unwrap_or(30)
                     .clamp(1, 120);
+                let cwd = crate::server::resolve_exec_cwd(args.get("cwd").and_then(Value::as_str));
                 let mut cmd = tokio::process::Command::new("/bin/sh");
                 cmd.arg("-lc")
                     .arg(cmd_str)
+                    .current_dir(&cwd)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
@@ -1665,8 +2363,13 @@ impl TurnRunner {
 
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
-                    Err(e) => return Some((json!({ "status": "error", "error": e.to_string() }).to_string(), true, None)),
+                    Err(e) => {
+                        return Some(ExecutedToolOutput::err(
+                            json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
+                        ))
+                    }
                 };
+                self.mark_turn_tainted(live, tool_name).await;
                 let out = match crate::server::wait_child_bounded(
                     &mut child,
                     timeout_secs,
@@ -1679,28 +2382,36 @@ impl TurnRunner {
                         exit_code,
                         stdout,
                         stderr,
-                    }) => (
-                        json!({
+                    }) => ExecutedToolOutput {
+                        result_json: json!({
                             "status": if exit_code == 0 { "ok" } else { "error" },
+                            "ok": exit_code == 0,
                             "exitCode": exit_code,
+                            "cwd": cwd.display().to_string(),
                             "stdout": stdout.chars().take(6000).collect::<String>(),
                             "stderr": stderr.chars().take(2000).collect::<String>(),
                             "executionHost": "daemon_in_process",
                         })
                         .to_string(),
-                        exit_code != 0,
-                        None,
-                    ),
-                    Ok(crate::server::BoundedExecOutput::TimedOut) => (
-                        json!({ "status": "error", "error": "command timed out" }).to_string(),
-                        true,
-                        None,
-                    ),
-                    Err(e) => (
-                        json!({ "status": "error", "error": e.to_string() }).to_string(),
-                        true,
-                        None,
-                    ),
+                        is_err: exit_code != 0,
+                        partial_failure: false,
+                        tainted: true,
+                        browser_meta: None,
+                    },
+                    Ok(crate::server::BoundedExecOutput::TimedOut) => ExecutedToolOutput {
+                        result_json: json!({ "status": "error", "ok": false, "error": "command_timed_out", "message": "command timed out" }).to_string(),
+                        is_err: true,
+                        partial_failure: false,
+                        tainted: true,
+                        browser_meta: None,
+                    },
+                    Err(e) => ExecutedToolOutput {
+                        result_json: json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
+                        is_err: true,
+                        partial_failure: false,
+                        tainted: true,
+                        browser_meta: None,
+                    },
                 };
                 Some(out)
             }
@@ -1716,7 +2427,7 @@ impl TurnRunner {
                     .len();
                 let running_turns = self.active_turn_summaries().await;
                 let browser_autonomy = req.effective_browser_autonomy();
-                Some((
+                Some(ExecutedToolOutput::ok(
                     json!({
                         "status": "ok",
                         "executionHost": "daemon_in_process",
@@ -1730,6 +2441,7 @@ impl TurnRunner {
                         "autonomy": {
                             "browserAutonomy": browser_autonomy,
                             "browserCommitPolicy": browser_autonomy,
+                            "execPolicy": req.effective_exec_policy(),
                             "turnRunnerCanAutoApprove": browser_autonomy == "full",
                             "hitlAutoResume": true,
                         },
@@ -1742,17 +2454,118 @@ impl TurnRunner {
                         },
                     })
                     .to_string(),
-                    false,
-                    None,
                 ))
             }
-            "daemon_fs_list" => Some(map_res(crate::server::handle_fs_list(&self.data_dir, args).await)),
-            "daemon_fs_read" => Some(map_res(crate::server::handle_fs_read(&self.data_dir, args).await)),
-            "kira_script_list" => Some(map_res(crate::server::handle_scripts_list(&self.db, args).await)),
-            "kira_script_inspect" => Some(map_res(crate::server::handle_scripts_inspect(&self.db, args).await)),
-            "kira_script_save" => Some(map_res(crate::server::handle_scripts_save(&self.db, args).await)),
-            "kira_script_patch" => Some(map_res(crate::server::handle_scripts_patch(&self.db, args).await)),
-            "kira_script_delete" => Some(map_res(crate::server::handle_scripts_delete(&self.db, args).await)),
+            "daemon_fs_list" => Some(map_res(crate::server::handle_fs_list(&self.data_dir, args).await, false)),
+            "daemon_fs_read" => Some(map_res(crate::server::handle_fs_read(&self.data_dir, args).await, false)),
+            "kira_script_list" => Some(map_res(crate::server::handle_scripts_list(&self.db, args).await, false)),
+            "kira_script_inspect" => Some(map_res(crate::server::handle_scripts_inspect(&self.db, args).await, false)),
+            "kira_script_save" | "kira_script_update" => {
+                // Do not hijack phone-local workflow macros (`steps` array with no `source`).
+                if args.get("steps").is_some() && args.get("source").is_none() {
+                    return None;
+                }
+                if is_tainted {
+                    let sid = args
+                        .get("script_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("script");
+                    let target_summary = format!("script.save ({sid})");
+                    let prompt = format!(
+                        "Approve saving script `{sid}` after reading external content?"
+                    );
+                    let payload = json!({
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                        "params": args,
+                    });
+                    return Some(
+                        self.request_hitl_approval(
+                            req,
+                            live,
+                            "scsave",
+                            "script.save",
+                            tool_name,
+                            target_summary,
+                            prompt,
+                            payload,
+                            args,
+                        )
+                        .await,
+                    );
+                }
+                Some(map_res(crate::server::handle_scripts_save(&self.db, args).await, false))
+            }
+            "kira_script_patch" => {
+                if is_tainted {
+                    let sid = args
+                        .get("script_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("script");
+                    let diff_preview = build_script_patch_diff_preview(args);
+                    let target_summary = format!("script.patch ({sid})");
+                    let prompt = format!(
+                        "Approve patch to script `{sid}`?\n{diff_preview}"
+                    );
+                    let payload = json!({
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                        "diffPreview": diff_preview,
+                        "params": args,
+                    });
+                    return Some(
+                        self.request_hitl_approval(
+                            req,
+                            live,
+                            "scpatch",
+                            "script.patch",
+                            tool_name,
+                            target_summary,
+                            prompt,
+                            payload,
+                            args,
+                        )
+                        .await,
+                    );
+                }
+                Some(map_res(crate::server::handle_scripts_patch(&self.db, args).await, false))
+            }
+            "kira_script_delete" => {
+                if is_tainted {
+                    let sid = args
+                        .get("script_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("script");
+                    let target_summary = format!("script.delete ({sid})");
+                    let prompt = format!("Approve deleting script `{sid}`?");
+                    let payload = json!({
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                        "params": args,
+                    });
+                    return Some(
+                        self.request_hitl_approval(
+                            req,
+                            live,
+                            "scdel",
+                            "script.delete",
+                            tool_name,
+                            target_summary,
+                            prompt,
+                            payload,
+                            args,
+                        )
+                        .await,
+                    );
+                }
+                Some(map_res(crate::server::handle_scripts_delete(&self.db, args).await, false))
+            }
             "kira_script_run" => {
                 let script_id = args
                     .get("script_id")
@@ -1762,7 +2575,9 @@ impl TurnRunner {
                     .unwrap_or("")
                     .trim();
                 if script_id.is_empty() {
-                    return Some((json!({ "status": "error", "error": "missing script_id" }).to_string(), true, None));
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "missing_script_id", "message": "missing script_id" }).to_string(),
+                    ));
                 }
                 let script_args = args
                     .get("args")
@@ -1775,31 +2590,100 @@ impl TurnRunner {
                     .and_then(Value::as_u64)
                     .unwrap_or(30)
                     .clamp(1, 120);
+                self.mark_turn_tainted(live, tool_name).await;
                 Some(map_res(
                     crate::server::run_saved_script_on_db(&self.db, script_id, &script_args, timeout_secs).await,
+                    true,
                 ))
             }
             "daemon_schedule_create" => {
+                // Don't hijack phone-only convenience schedules that specify `fetch_url` with target="phone".
+                let explicit_phone = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(|t| t.eq_ignore_ascii_case("phone"))
+                    .unwrap_or(false);
+                if explicit_phone {
+                    return None;
+                }
                 let mut p = args.as_object().cloned().unwrap_or_default();
                 p.entry("space_id".to_string()).or_insert_with(|| json!(req.space_id));
                 p.entry("origin_chat_id".to_string()).or_insert_with(|| json!(req.chat_id));
-                Some(map_res(crate::server::handle_routines_upsert(&self.db, &Value::Object(p)).await))
+                let full_params = Value::Object(p);
+                if is_tainted {
+                    let name = full_params
+                        .get("name")
+                        .or_else(|| full_params.get("routine_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("routine");
+                    let target_summary = format!("daemon.schedule_create ({name})");
+                    let prompt = format!(
+                        "Approve creating scheduled routine `{name}` after reading external content?"
+                    );
+                    let payload = json!({
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                        "params": full_params,
+                    });
+                    return Some(
+                        self.request_hitl_approval(
+                            req,
+                            live,
+                            "sched",
+                            "daemon.schedule_create",
+                            tool_name,
+                            target_summary,
+                            prompt,
+                            payload,
+                            &full_params,
+                        )
+                        .await,
+                    );
+                }
+                Some(map_res(crate::server::handle_routines_upsert(&self.db, &full_params).await, false))
             }
-            "daemon_routine_update" => Some(map_res(crate::server::handle_routines_update(&self.db, args).await)),
+            "daemon_schedule_delete" => {
+                let routine_id = args
+                    .get("routine_id")
+                    .or_else(|| args.get("routineId"))
+                    .or_else(|| args.get("schedule_id"))
+                    .or_else(|| args.get("scheduleId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if routine_id.is_empty() {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "missing_routine_id", "message": "missing routine_id" }).to_string(),
+                    ));
+                }
+                Some(map_res(
+                    self.db
+                        .delete_routine(routine_id.clone())
+                        .await
+                        .map(|d| json!({ "routineId": routine_id, "deleted": d }))
+                        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())),
+                    false,
+                ))
+            }
+            "daemon_routine_update" => Some(map_res(crate::server::handle_routines_update(&self.db, args).await, false)),
             "daemon_routine_list" | "daemon_schedule_list" => {
                 match self.db.list_routines(false).await {
-                    Ok(rows) => Some((
+                    Ok(rows) => Some(ExecutedToolOutput::ok(
                         json!({ "status": "ok", "routines": rows, "executionHost": "daemon_in_process" }).to_string(),
-                        false,
-                        None,
                     )),
-                    Err(e) => Some((json!({ "status": "error", "error": e.to_string() }).to_string(), true, None)),
+                    Err(e) => Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
+                    )),
                 }
             }
             "daemon_routine_control" => {
                 let routine_id = args
                     .get("routine_id")
                     .or_else(|| args.get("routineId"))
+                    .or_else(|| args.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
@@ -1811,7 +2695,9 @@ impl TurnRunner {
                     .trim()
                     .to_ascii_lowercase();
                 if routine_id.is_empty() {
-                    return Some((json!({ "status": "error", "error": "missing routine_id" }).to_string(), true, None));
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "missing_routine_id", "message": "missing routine_id" }).to_string(),
+                    ));
                 }
                 match action.as_str() {
                     "pause" | "disable" => Some(map_res(
@@ -1820,6 +2706,7 @@ impl TurnRunner {
                             .await
                             .map(|u| json!({ "routineId": routine_id, "enabled": false, "updated": u }))
                             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())),
+                        false,
                     )),
                     "resume" | "enable" => Some(map_res(
                         self.db
@@ -1827,6 +2714,7 @@ impl TurnRunner {
                             .await
                             .map(|u| json!({ "routineId": routine_id, "enabled": true, "updated": u }))
                             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())),
+                        false,
                     )),
                     "delete" | "remove" => Some(map_res(
                         self.db
@@ -1834,21 +2722,51 @@ impl TurnRunner {
                             .await
                             .map(|d| json!({ "routineId": routine_id, "deleted": d }))
                             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())),
+                        false,
                     )),
-                    _ => Some(map_res(crate::server::handle_routines_update(&self.db, args).await)),
+                    _ => Some(map_res(crate::server::handle_routines_update(&self.db, args).await, false)),
                 }
             }
             "daemon_routine_run" => {
                 let routine_id = args
                     .get("routine_id")
                     .or_else(|| args.get("routineId"))
+                    .or_else(|| args.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                if is_tainted {
+                    let target_summary = format!("daemon.routine_run ({routine_id})");
+                    let prompt = format!(
+                        "Approve running routine `{routine_id}` after reading external content?"
+                    );
+                    let payload = json!({
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                        "params": args,
+                    });
+                    return Some(
+                        self.request_hitl_approval(
+                            req,
+                            live,
+                            "rrun",
+                            "daemon.routine_run",
+                            tool_name,
+                            target_summary,
+                            prompt,
+                            payload,
+                            args,
+                        )
+                        .await,
+                    );
+                }
                 let routines = self.db.list_routines(false).await.unwrap_or_default();
                 let Some(rt) = routines.into_iter().find(|r| r.routine_id == routine_id) else {
-                    return Some((json!({ "status": "error", "error": "not_found", "message": format!("unknown routine '{routine_id}'") }).to_string(), true, None));
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "not_found", "message": format!("unknown routine '{routine_id}'") }).to_string(),
+                    ));
                 };
                 let now = now_unix_millis();
                 let occ_id = crate::scheduler::deterministic_occurrence_id(&rt.routine_id, now);
@@ -1867,21 +2785,19 @@ impl TurnRunner {
                     })
                     .await;
                 match self.scheduler.execute_occurrence(&rt, &occ_id).await {
-                    Ok(crate::scheduler::StepExecutionOutcome::Completed { final_output }) => Some((
+                    Ok(crate::scheduler::StepExecutionOutcome::Completed { final_output }) => Some(ExecutedToolOutput::ok(
                         json!({ "status": "ok", "occurrenceId": occ_id, "output": final_output.chars().take(4000).collect::<String>(), "executionHost": "daemon_in_process" }).to_string(),
-                        false,
-                        None,
                     )),
-                    Ok(crate::scheduler::StepExecutionOutcome::AwaitingApproval { effect_id, step_index }) => Some((
+                    Ok(crate::scheduler::StepExecutionOutcome::AwaitingApproval { effect_id, step_index }) => Some(ExecutedToolOutput::ok(
                         json!({ "status": "awaiting_approval", "occurrenceId": occ_id, "effectId": effect_id, "stepIndex": step_index, "executionHost": "daemon_in_process" }).to_string(),
-                        false,
-                        None,
                     )),
-                    Err(e) => Some((json!({ "status": "error", "error": e.to_string() }).to_string(), true, None)),
+                    Err(e) => Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
+                    )),
                 }
             }
-            "daemon_logs_read" => Some(map_res(crate::server::handle_logs_read(&self.db, args).await)),
-            "kira_thread_inspect" => Some(map_res(crate::server::handle_threads_inspect(&self.db, args).await)),
+            "daemon_logs_read" => Some(map_res(crate::server::handle_logs_read(&self.db, args).await, false)),
+            "kira_thread_inspect" => Some(map_res(crate::server::handle_threads_inspect(&self.db, args).await, false)),
             _ => None,
         }
     }
@@ -1892,7 +2808,7 @@ impl TurnRunner {
         tool_name: &str,
         args: &Value,
         live: &Arc<Mutex<LiveTurnState>>,
-    ) -> Option<(String, bool, Option<DaemonBrowserToolMeta>)> {
+    ) -> Option<ExecutedToolOutput> {
         let mut params = match args {
             Value::Object(m) => m.clone(),
             _ => serde_json::Map::new(),
@@ -1916,6 +2832,7 @@ impl TurnRunner {
         }
 
         let autonomy = req.effective_browser_autonomy();
+        let started_ms = now_unix_millis();
 
         if tool_name == "browser_commit" {
             let idem_key = params
@@ -1934,13 +2851,19 @@ impl TurnRunner {
                         if let Some(obj) = cached.as_object_mut() {
                             obj.insert("deduplicated".to_string(), json!(true));
                         }
-                        return Some((cached.to_string(), false, None));
+                        return Some(ExecutedToolOutput {
+                            result_json: cached.to_string(),
+                            is_err: false,
+                            partial_failure: false,
+                            tainted: true,
+                            browser_meta: None,
+                        });
                     }
                 }
             }
 
             if autonomy == "readonly" {
-                return Some((
+                return Some(ExecutedToolOutput::err(
                     json!({
                         "status": "error",
                         "ok": false,
@@ -1950,8 +2873,6 @@ impl TurnRunner {
                         "message": "Browser autonomy is set to readonly; mutating commits are disabled."
                     })
                     .to_string(),
-                    true,
-                    None,
                 ));
             }
 
@@ -1959,6 +2880,7 @@ impl TurnRunner {
                 // Full browser autonomy: execute `browser.act` with internal approval while keeping
                 // kira-cdp's hard password/payment/OTP/CAPTCHA/SSRF takeover guards intact.
                 params.insert("approved".to_string(), json!(true));
+                self.mark_turn_tainted(live, tool_name).await;
                 return match self.browser.handle_rpc("browser.act", Value::Object(params)).await {
                     Ok(mut val) => {
                         strip_large_base64_for_llm(&mut val, false);
@@ -1972,20 +2894,61 @@ impl TurnRunner {
                             let mut guard = self.browser_idempotency.lock().await;
                             guard.insert(key.clone(), (now_unix_millis(), val.clone()));
                         }
-                        Some((val.to_string(), false, meta))
+                        let _ = self
+                            .db
+                            .append_event(
+                                "browser.commit".to_string(),
+                                Some(req.turn_id.clone()),
+                                Some(req.chat_id.clone()),
+                                json!({
+                                    "tool": "browser_commit",
+                                    "rpc": "browser.act",
+                                    "ok": true,
+                                    "durationMs": (now_unix_millis() - started_ms).max(0),
+                                    "url": meta.as_ref().and_then(|m| m.url.clone()),
+                                    "autonomy": "full",
+                                })
+                                .to_string(),
+                            )
+                            .await;
+                        Some(ExecutedToolOutput {
+                            result_json: val.to_string(),
+                            is_err: false,
+                            partial_failure: false,
+                            tainted: true,
+                            browser_meta: meta,
+                        })
                     }
-                    Err(e) => Some((
-                        json!({ "status": "error", "ok": false, "error": e.to_string(), "target": "daemon", "retryable": true }).to_string(),
-                        true,
-                        None,
-                    )),
+                    Err(e) => {
+                        let _ = self
+                            .db
+                            .append_event(
+                                "browser.commit".to_string(),
+                                Some(req.turn_id.clone()),
+                                Some(req.chat_id.clone()),
+                                json!({
+                                    "tool": "browser_commit",
+                                    "rpc": "browser.act",
+                                    "ok": false,
+                                    "durationMs": (now_unix_millis() - started_ms).max(0),
+                                    "error": e.to_string(),
+                                })
+                                .to_string(),
+                            )
+                            .await;
+                        Some(ExecutedToolOutput {
+                            result_json: json!({ "status": "error", "ok": false, "error": e.to_string(), "target": "daemon", "retryable": true }).to_string(),
+                            is_err: true,
+                            partial_failure: false,
+                            tainted: true,
+                            browser_meta: None,
+                        })
+                    }
                 };
             }
 
             // `ask` mode: persist a real `daemon_effects` approval row, notify the user with a push
             // & delta card, and register a waiter so `execute_turn_task` suspends & auto-resumes!
-            let effect_id = format!("eff_br_{:x}", now_unix_millis());
-            let now_ms = now_unix_millis();
             let action_desc = params
                 .get("action")
                 .and_then(Value::as_str)
@@ -1996,105 +2959,27 @@ impl TurnRunner {
             } else {
                 format!("browser.{action_desc} ({ref_desc})")
             };
-            let _ = self
-                .db
-                .create_effect(crate::db::DaemonEffectRow {
-                    effect_id: effect_id.clone(),
-                    occurrence_id: Some(req.turn_id.clone()),
-                    kind: "browser.commit".to_string(),
-                    target: target_summary.clone(),
-                    payload_json: json!({
-                        "turnId": req.turn_id,
-                        "chatId": req.chat_id,
-                        "spaceId": req.space_id,
-                        "browserParams": Value::Object(params.clone()),
-                    })
-                    .to_string(),
-                    expected_tool_digest: None,
-                    status: "pending_approval".to_string(),
-                    decision_by: None,
-                    decision_sig_hex: None,
-                    result_json: None,
-                    last_error: None,
-                    created_at: now_ms,
-                    updated_at: now_ms,
-                })
-                .await;
-
-            let (tx, rx) = oneshot::channel();
-            {
-                let mut st = live.lock().await;
-                st.pending_approval_id = Some(effect_id.clone());
-                st.pending_approval_rx = Some(rx);
-                st.approval_waiters.insert(effect_id.clone(), tx);
-                st.push_delta(TurnDeltaItem {
-                    seq: 0,
-                    kind: "approval_required".to_string(),
-                    text: Some(format!("Approve {target_summary}?")),
-                    tool_name: Some("browser_commit".to_string()),
-                    call_id: None,
-                    args_json: Some(Value::Object(params).to_string()),
-                    ok: None,
-                    summary: Some(effect_id.clone()),
-                    duration_ms: None,
-                    browser_url: None,
-                    browser_title: None,
-                    browser_closed: None,
-                });
-            }
-
-            if let Ok(rec) = self
-                .db
-                .append_event(
-                    "effect.pending_approval",
-                    Some(req.turn_id.clone()),
-                    Some(req.chat_id.clone()),
-                    json!({
-                        "effectId": effect_id,
-                        "kind": "browser.commit",
-                        "target": target_summary,
-                        "turnId": req.turn_id,
-                        "chatId": req.chat_id,
-                        "spaceId": req.space_id,
-                    })
-                    .to_string(),
+            let params_val = Value::Object(params);
+            let payload = json!({
+                "turnId": req.turn_id,
+                "chatId": req.chat_id,
+                "spaceId": req.space_id,
+                "browserParams": params_val,
+            });
+            return Some(
+                self.request_hitl_approval(
+                    req,
+                    live,
+                    "br",
+                    "browser.commit",
+                    "browser_commit",
+                    target_summary.clone(),
+                    format!("Approve {target_summary}?"),
+                    payload,
+                    &params_val,
                 )
-                .await
-            {
-                let _ = self
-                    .scheduler
-                    .dispatch_event_push(DaemonPushEvent {
-                        seq: rec.seq.max(0) as u64,
-                        kind: "approval_required".to_string(),
-                        title: "Approval needed".to_string(),
-                        body: format!("Approve {target_summary}?"),
-                        category: "KIRA_APPROVAL".to_string(),
-                        thread_id: Some(req.chat_id.clone()),
-                        space_id: Some(req.space_id.clone()),
-                        chat_id: Some(req.chat_id.clone()),
-                        effect_id: Some(effect_id.clone()),
-                        deep_link: format!("kira://chat/{}?space={}", req.chat_id, req.space_id),
-                        force_immediate: true,
-                        priority: Some("high".to_string()),
-                    })
-                    .await;
-            }
-
-            return Some((
-                json!({
-                    "status": "require_hitl",
-                    "ok": false,
-                    "approval_id": effect_id,
-                    "effect_id": effect_id,
-                    "error": "human_approval_required",
-                    "tool": "browser_commit",
-                    "target": "daemon",
-                    "message": "Persisted approval request created; turn will auto-resume once approved or denied."
-                })
-                .to_string(),
-                true,
-                None,
-            ));
+                .await,
+            );
         }
 
         let rpc_method = match tool_name {
@@ -2113,10 +2998,13 @@ impl TurnRunner {
         if (rpc_method == "browser.act" || rpc_method == "browser.batch") && autonomy == "full" {
             params.insert("approved".to_string(), json!(true));
         }
+        if rpc_method != "browser.close" {
+            self.mark_turn_tainted(live, tool_name).await;
+        }
         match self.browser.handle_rpc(rpc_method, Value::Object(params)).await {
             Ok(mut val) => {
-                // Opus Item 1 P0 fix: strip huge base64 screenshot payloads so `status: require_hitl`
-                // or action outcomes are NEVER truncated off the 12,000-char tool result window!
+                // Opus Item 1 P0 fix: strip huge base64 screenshot payloads recursively so `status: require_hitl`
+                // or action outcomes are NEVER truncated off the tool result window!
                 strip_large_base64_for_llm(&mut val, rpc_method == "browser.screenshot");
                 let meta = extract_browser_meta(rpc_method, &val);
                 let is_hitl = val.get("status").and_then(Value::as_str) == Some("require_hitl")
@@ -2131,13 +3019,57 @@ impl TurnRunner {
                         obj.insert("turn_runner_can_auto_approve".to_string(), json!(autonomy == "full"));
                     }
                 }
-                Some((val.to_string(), is_hitl, meta))
+                let _ = self
+                    .db
+                    .append_event(
+                        rpc_method.to_string(),
+                        Some(req.turn_id.clone()),
+                        Some(req.chat_id.clone()),
+                        json!({
+                            "tool": tool_name,
+                            "rpc": rpc_method,
+                            "ok": !is_hitl,
+                            "status": val.get("status").and_then(Value::as_str).unwrap_or("ok"),
+                            "durationMs": (now_unix_millis() - started_ms).max(0),
+                            "url": meta.as_ref().and_then(|m| m.url.clone()),
+                            "title": meta.as_ref().and_then(|m| m.title.clone()),
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                Some(ExecutedToolOutput {
+                    result_json: val.to_string(),
+                    is_err: is_hitl,
+                    partial_failure: false,
+                    tainted: rpc_method != "browser.close",
+                    browser_meta: meta,
+                })
             }
-            Err(e) => Some((
-                json!({ "status": "error", "ok": false, "error": e.to_string(), "target": "daemon", "retryable": true }).to_string(),
-                true,
-                None,
-            )),
+            Err(e) => {
+                let _ = self
+                    .db
+                    .append_event(
+                        rpc_method.to_string(),
+                        Some(req.turn_id.clone()),
+                        Some(req.chat_id.clone()),
+                        json!({
+                            "tool": tool_name,
+                            "rpc": rpc_method,
+                            "ok": false,
+                            "durationMs": (now_unix_millis() - started_ms).max(0),
+                            "error": e.to_string(),
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                Some(ExecutedToolOutput {
+                    result_json: json!({ "status": "error", "ok": false, "error": e.to_string(), "target": "daemon", "retryable": true }).to_string(),
+                    is_err: true,
+                    partial_failure: false,
+                    tainted: rpc_method != "browser.close",
+                    browser_meta: None,
+                })
+            }
         }
     }
 
@@ -2483,6 +3415,9 @@ impl TurnRunner {
             .map_err(|e| format!("anthropic body: {e}"))?;
         let v: Value = serde_json::from_str(&text_body).map_err(|e| format!("anthropic json: {e}"))?;
         let mut out = LlmStepOutput::default();
+        if let Some(sr) = v.get("stop_reason").and_then(Value::as_str) {
+            out.finish_reason = Some(sr.to_string());
+        }
         if let Some(u) = v.get("usage") {
             out.usage.input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
             out.usage.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -2496,20 +3431,9 @@ impl TurnRunner {
                             out.text.push_str(t);
                             let mut st = live.lock().await;
                             st.reply_text.push_str(t);
-                            st.push_delta(TurnDeltaItem {
-                                seq: 0,
-                                kind: "text".to_string(),
-                                text: Some(t.to_string()),
-                                tool_name: None,
-                                call_id: None,
-                                args_json: None,
-                                ok: None,
-                                summary: None,
-                                duration_ms: None,
-                                browser_url: None,
-                                browser_title: None,
-                                browser_closed: None,
-                            });
+                            let mut delta = TurnDeltaItem::new("text");
+                            delta.text = Some(t.to_string());
+                            st.push_delta(delta);
                         }
                     }
                     Some("tool_use") => {
@@ -2566,6 +3490,21 @@ async fn process_gemini_sse_line(
             .and_then(Value::as_u64)
             .unwrap_or(out.usage.reasoning_tokens);
     }
+    if let Some(br) = v
+        .get("promptFeedback")
+        .and_then(|pf| pf.get("blockReason"))
+        .and_then(Value::as_str)
+    {
+        out.block_reason = Some(br.to_string());
+    }
+    if let Some(cand) = v.get("candidates").and_then(Value::as_array).and_then(|c| c.first()) {
+        if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+            out.finish_reason = Some(fr.to_string());
+        }
+        if let Some(fm) = cand.get("finishMessage").and_then(Value::as_str) {
+            out.finish_message = Some(fm.chars().take(300).collect());
+        }
+    }
     if let Some(parts) = v
         .get("candidates")
         .and_then(Value::as_array)
@@ -2602,38 +3541,16 @@ async fn process_gemini_sse_line(
                     out.thinking.push_str(text);
                     let mut st = live.lock().await;
                     st.thinking_text.push_str(text);
-                    st.push_delta(TurnDeltaItem {
-                        seq: 0,
-                        kind: "thinking".to_string(),
-                        text: Some(text.to_string()),
-                        tool_name: None,
-                        call_id: None,
-                        args_json: None,
-                        ok: None,
-                        summary: None,
-                        duration_ms: None,
-                        browser_url: None,
-                        browser_title: None,
-                        browser_closed: None,
-                    });
+                    let mut delta = TurnDeltaItem::new("thinking");
+                    delta.text = Some(text.to_string());
+                    st.push_delta(delta);
                 } else {
                     out.text.push_str(text);
                     let mut st = live.lock().await;
                     st.reply_text.push_str(text);
-                    st.push_delta(TurnDeltaItem {
-                        seq: 0,
-                        kind: "text".to_string(),
-                        text: Some(text.to_string()),
-                        tool_name: None,
-                        call_id: None,
-                        args_json: None,
-                        ok: None,
-                        summary: None,
-                        duration_ms: None,
-                        browser_url: None,
-                        browser_title: None,
-                        browser_closed: None,
-                    });
+                    let mut delta = TurnDeltaItem::new("text");
+                    delta.text = Some(text.to_string());
+                    st.push_delta(delta);
                 }
             }
         }
@@ -2676,78 +3593,62 @@ async fn process_openai_sse_line(
             .and_then(Value::as_u64)
             .unwrap_or(out.usage.reasoning_tokens);
     }
-    if let Some(delta) = v
+    if let Some(first_choice) = v
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
-        .and_then(|c| c.get("delta"))
     {
-        if let Some(reasoning) = delta
-            .get("reasoning_content")
-            .or_else(|| delta.get("reasoning"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            out.thinking.push_str(reasoning);
-            let mut st = live.lock().await;
-            st.thinking_text.push_str(reasoning);
-            st.push_delta(TurnDeltaItem {
-                seq: 0,
-                kind: "thinking".to_string(),
-                text: Some(reasoning.to_string()),
-                tool_name: None,
-                call_id: None,
-                args_json: None,
-                ok: None,
-                summary: None,
-                duration_ms: None,
-                browser_url: None,
-                browser_title: None,
-                browser_closed: None,
-            });
+        if let Some(fr) = first_choice.get("finish_reason").and_then(Value::as_str) {
+            if !fr.is_empty() {
+                out.finish_reason = Some(fr.to_string());
+            }
         }
-        if let Some(content) = delta
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            out.text.push_str(content);
-            let mut st = live.lock().await;
-            st.reply_text.push_str(content);
-            st.push_delta(TurnDeltaItem {
-                seq: 0,
-                kind: "text".to_string(),
-                text: Some(content.to_string()),
-                tool_name: None,
-                call_id: None,
-                args_json: None,
-                ok: None,
-                summary: None,
-                duration_ms: None,
-                browser_url: None,
-                browser_title: None,
-                browser_closed: None,
-            });
-        }
-        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-            for tc in tcs {
-                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let entry = partial_calls
-                    .entry(idx)
-                    .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
-                if let Some(id) = tc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    entry.0 = id.to_string();
-                }
-                if let Some(func) = tc.get("function") {
-                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                        entry.1.push_str(name);
+        if let Some(delta) = first_choice.get("delta") {
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                out.thinking.push_str(reasoning);
+                let mut st = live.lock().await;
+                st.thinking_text.push_str(reasoning);
+                let mut d = TurnDeltaItem::new("thinking");
+                d.text = Some(reasoning.to_string());
+                st.push_delta(d);
+            }
+            if let Some(content) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                out.text.push_str(content);
+                let mut st = live.lock().await;
+                st.reply_text.push_str(content);
+                let mut d = TurnDeltaItem::new("text");
+                d.text = Some(content.to_string());
+                st.push_delta(d);
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let entry = partial_calls
+                        .entry(idx)
+                        .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+                    if let Some(id) = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.0 = id.to_string();
                     }
-                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                        entry.2.push_str(args);
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(Value::as_str) {
+                            entry.1.push_str(name);
+                        }
+                        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                            entry.2.push_str(args);
+                        }
                     }
                 }
             }
@@ -2771,16 +3672,296 @@ fn normalize_args_for_loop_sig(args: &Value) -> String {
 }
 
 fn strip_large_base64_for_llm(val: &mut Value, keep_small_screenshot: bool) {
-    if let Some(obj) = val.as_object_mut() {
-        for key in ["annotatedScreenshotBase64", "screenshotBase64", "base64"] {
-            if let Some(raw) = obj.get(key).and_then(Value::as_str) {
-                let len = raw.len();
-                if !keep_small_screenshot || len > 4_096 {
-                    obj.remove(key);
-                    obj.insert(format!("{key}Omitted"), json!(true));
-                    obj.insert(format!("{key}Bytes"), json!(len));
+    match val {
+        Value::Object(obj) => {
+            for key in ["annotatedScreenshotBase64", "screenshotBase64", "base64"] {
+                if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+                    let len = raw.len();
+                    if !keep_small_screenshot || len > 4_096 {
+                        obj.remove(key);
+                        obj.insert(format!("{key}Omitted"), json!(true));
+                        obj.insert(format!("{key}Bytes"), json!(len));
+                    }
                 }
             }
+            for (_, v) in obj.iter_mut() {
+                strip_large_base64_for_llm(v, keep_small_screenshot);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_large_base64_for_llm(item, keep_small_screenshot);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonicalize_tool_args(tool_name: &str, args: &Value) -> Value {
+    let Some(map) = args.as_object() else {
+        return args.clone();
+    };
+    let mut out = map.clone();
+    if tool_name.starts_with("kira_script_") {
+        if !out.contains_key("script_id") {
+            if let Some(id_val) = out.get("scriptId").or_else(|| out.get("id")).cloned() {
+                out.insert("script_id".to_string(), id_val);
+            }
+        }
+        if tool_name == "kira_script_run" {
+            if let Some(Value::String(raw)) = out.get("args").cloned() {
+                let trimmed = raw.trim();
+                if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                    if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                        out.insert("args".to_string(), parsed);
+                    }
+                }
+            }
+        }
+    } else if tool_name.starts_with("daemon_routine_") || tool_name.starts_with("daemon_schedule_") {
+        if !out.contains_key("routine_id") {
+            if let Some(id_val) = out
+                .get("routineId")
+                .or_else(|| out.get("schedule_id"))
+                .or_else(|| out.get("scheduleId"))
+                .or_else(|| out.get("id"))
+                .cloned()
+            {
+                out.insert("routine_id".to_string(), id_val);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn is_mutating_batch_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "kira_script_patch"
+            | "kira_script_save"
+            | "kira_script_update"
+            | "kira_script_delete"
+            | "daemon_exec"
+            | "daemon_workspace_exec"
+            | "daemon_schedule_create"
+            | "daemon_schedule_delete"
+            | "daemon_routine_run"
+            | "daemon_routine_update"
+            | "daemon_routine_control"
+            | "browser_commit"
+            | "browser_interact"
+            | "browser_batch"
+    )
+}
+
+fn is_content_filter_stop(finish_reason: Option<&str>, block_reason: Option<&str>) -> bool {
+    if block_reason.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return true;
+    }
+    matches!(
+        finish_reason.map(|s| s.trim().to_ascii_uppercase()).as_deref(),
+        Some("SAFETY" | "IMAGE_SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "CONTENT_FILTER")
+    )
+}
+
+fn tool_result_clip_limit(tool_name: &str) -> usize {
+    match tool_name {
+        "kira_script_inspect" | "daemon_logs_read" | "tool_batch" => 28_000,
+        _ => 12_000,
+    }
+}
+
+fn clip_tool_result_with_marker(raw: &str, max_chars: usize) -> String {
+    let total_chars = raw.chars().count();
+    if total_chars <= max_chars {
+        return raw.to_string();
+    }
+    let kept: String = raw.chars().take(max_chars).collect();
+    format!(
+        "{kept}\n...[truncated {} of {} chars; call again with offset]",
+        total_chars.saturating_sub(max_chars),
+        total_chars
+    )
+}
+
+fn extract_target_key_from_args(args: &Value) -> String {
+    for k in ["script_id", "scriptId", "id", "routine_id", "routineId", "schedule_id", "url", "path", "command", "source"] {
+        if let Some(s) = args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return s.chars().take(64).collect();
+        }
+    }
+    "_".to_string()
+}
+
+fn extract_error_entries(
+    tool_name: &str,
+    args: &Value,
+    res_json: &str,
+    is_err: bool,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let parsed = serde_json::from_str::<Value>(res_json).ok();
+    if tool_name == "tool_batch" {
+        if let Some(arr) = parsed.as_ref().and_then(|v| v.get("results")).and_then(Value::as_array) {
+            for item in arr {
+                let item_ok = item.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let item_status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                if !item_ok || item_status == "error" {
+                    let sub_tool = item
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .unwrap_or("batch_item")
+                        .to_string();
+                    let sub_target = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("_")
+                        .to_string();
+                    let sub_err = item
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("result").and_then(|r| r.get("error")).and_then(Value::as_str))
+                        .unwrap_or("error")
+                        .chars()
+                        .take(80)
+                        .collect::<String>();
+                    out.push((sub_tool, sub_target, sub_err));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    let status = parsed.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str).unwrap_or("");
+    if is_err || status == "error" || status == "phone_offline" || status == "phone_bridge_timeout" {
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if !status.is_empty() { status } else { "tool_error" })
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let target = extract_target_key_from_args(args);
+        out.push((tool_name.to_string(), target, code));
+    }
+    out
+}
+
+fn build_script_patch_diff_preview(args: &Value) -> String {
+    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+        let mut lines = Vec::new();
+        for (idx, edit) in edits.iter().take(4).enumerate() {
+            let old_s: String = edit
+                .get("old_text")
+                .or_else(|| edit.get("oldText"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            let new_s: String = edit
+                .get("new_text")
+                .or_else(|| edit.get("newText"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            lines.push(format!("#{} - {}\n   + {}", idx + 1, old_s.replace('\n', "\\n"), new_s.replace('\n', "\\n")));
+        }
+        return lines.join("\n");
+    }
+    let old_s: String = args
+        .get("old_text")
+        .or_else(|| args.get("oldText"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(180)
+        .collect();
+    let new_s: String = args
+        .get("new_text")
+        .or_else(|| args.get("newText"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(180)
+        .collect();
+    format!("- {}\n+ {}", old_s.replace('\n', "\\n"), new_s.replace('\n', "\\n"))
+}
+
+fn project_and_bound_batch_output(
+    raw_json: &str,
+    path: Option<&str>,
+    pick_fields: &[String],
+    max_chars: usize,
+) -> (Value, bool) {
+    let mut val = serde_json::from_str::<Value>(raw_json)
+        .unwrap_or_else(|_| Value::String(raw_json.to_string()));
+    if let Some(dot_path) = path {
+        let mut cur = &val;
+        for seg in dot_path.split('.').filter(|s| !s.is_empty()) {
+            cur = match cur {
+                Value::Object(m) => m.get(seg).unwrap_or(&Value::Null),
+                Value::Array(arr) => seg
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| arr.get(i))
+                    .unwrap_or(&Value::Null),
+                _ => &Value::Null,
+            };
+        }
+        val = cur.clone();
+    }
+    if !pick_fields.is_empty() {
+        if let Value::Object(ref m) = val {
+            let mut picked = serde_json::Map::new();
+            for f in pick_fields {
+                if let Some(v) = m.get(f) {
+                    picked.insert(f.clone(), v.clone());
+                }
+            }
+            val = Value::Object(picked);
+        }
+    }
+    let serialized = val.to_string();
+    let total_chars = serialized.chars().count();
+    if total_chars <= max_chars {
+        (val, false)
+    } else {
+        let clipped = clip_tool_result_with_marker(&serialized, max_chars);
+        (Value::String(clipped), true)
+    }
+}
+
+struct ExecutedToolOutput {
+    result_json: String,
+    is_err: bool,
+    partial_failure: bool,
+    tainted: bool,
+    browser_meta: Option<DaemonBrowserToolMeta>,
+}
+
+impl ExecutedToolOutput {
+    fn ok(result_json: String) -> Self {
+        Self {
+            result_json,
+            is_err: false,
+            partial_failure: false,
+            tainted: false,
+            browser_meta: None,
+        }
+    }
+
+    fn err(result_json: String) -> Self {
+        Self {
+            result_json,
+            is_err: true,
+            partial_failure: false,
+            tainted: false,
+            browser_meta: None,
         }
     }
 }
@@ -2826,6 +4007,9 @@ struct LlmStepOutput {
     thinking: String,
     tool_calls: Vec<ParsedToolCall>,
     usage: TurnUsageDto,
+    finish_reason: Option<String>,
+    finish_message: Option<String>,
+    block_reason: Option<String>,
 }
 
 struct ParsedToolCall {
@@ -3617,7 +4801,7 @@ mod tests {
             }
         }
         assert!(saw_none_mode.load(Ordering::SeqCst), "must run final tool-less wrap-up with mode=NONE; poll={poll}");
-        assert_eq!(poll["status"], json!("completed"));
+        assert_eq!(poll["status"], json!("paused"));
         assert_eq!(poll["pausedReason"], json!("step_limit_reached"));
         assert_eq!(poll["canContinue"], json!(true));
         assert!(poll["replyText"].as_str().unwrap().contains("tap Continue"));
@@ -3714,6 +4898,9 @@ mod tests {
             finished_at: None,
             last_phone_poll_at: 0,
             active_pollers: Arc::new(AtomicUsize::new(0)),
+            tainted: false,
+            taint_sources: Vec::new(),
+            bridge_timed_out: false,
             next_delta_seq: 0,
             deltas: Vec::new(),
             tool_events: Vec::new(),
@@ -3723,15 +4910,15 @@ mod tests {
         }));
 
         // 1. Undeclared `daemon_exec` MUST be rejected with `tool_not_allowed`
-        let (exec_res, exec_err, _) = runner
+        let exec_out = runner
             .execute_tool(&req, "c_exec", "daemon_exec", &json!({ "command": "id" }), &live)
             .await;
-        assert!(exec_err);
-        let exec_val: Value = serde_json::from_str(&exec_res).unwrap();
+        assert!(exec_out.is_err);
+        let exec_val: Value = serde_json::from_str(&exec_out.result_json).unwrap();
         assert_eq!(exec_val["error"], json!("tool_not_allowed"));
 
         // 2. `browser_interact` MUST strip LLM-supplied `"approved": true`
-        let (_, interact_err, _) = runner
+        let interact_out = runner
             .execute_tool(
                 &req,
                 "c_int",
@@ -3740,7 +4927,8 @@ mod tests {
                 &live,
             )
             .await;
-        assert!(!interact_err);
+        assert!(!interact_out.is_err);
+        assert!(interact_out.tainted);
         {
             let calls = captured_params.lock().await;
             assert_eq!(calls.len(), 1);
@@ -3753,7 +4941,7 @@ mod tests {
         }
 
         // 3. `browser_commit` MUST NOT auto-approve; returns `require_hitl` without invoking browser.act
-        let (commit_res, commit_err, _) = runner
+        let commit_out = runner
             .execute_tool(
                 &req,
                 "c_com",
@@ -3762,8 +4950,8 @@ mod tests {
                 &live,
             )
             .await;
-        assert!(commit_err);
-        let commit_val: Value = serde_json::from_str(&commit_res).unwrap();
+        assert!(commit_out.is_err);
+        let commit_val: Value = serde_json::from_str(&commit_out.result_json).unwrap();
         assert_eq!(commit_val["status"], json!("require_hitl"));
         assert!(commit_val["approval_id"].as_str().is_some(), "ask mode must persist a real approval_id");
         assert_eq!(captured_params.lock().await.len(), 1, "browser_commit must not call browser.act in ask mode");
@@ -3771,7 +4959,7 @@ mod tests {
         // 4. `browser_commit` in `full` mode executes browser.act with approved=true and deduplicates idempotency_key
         let mut full_req = req.clone();
         full_req.browser_autonomy = "full".into();
-        let (full_res, full_err, _) = runner
+        let full_out = runner
             .execute_tool(
                 &full_req,
                 "c_full_1",
@@ -3780,9 +4968,9 @@ mod tests {
                 &live,
             )
             .await;
-        assert!(!full_err, "full mode commit should succeed: {full_res}");
+        assert!(!full_out.is_err, "full mode commit should succeed: {}", full_out.result_json);
         assert_eq!(captured_params.lock().await.len(), 2);
-        let (dedup_res, dedup_err, _) = runner
+        let dedup_out = runner
             .execute_tool(
                 &full_req,
                 "c_full_2",
@@ -3791,38 +4979,300 @@ mod tests {
                 &live,
             )
             .await;
-        assert!(!dedup_err);
-        let dedup_val: Value = serde_json::from_str(&dedup_res).unwrap();
+        assert!(!dedup_out.is_err);
+        let dedup_val: Value = serde_json::from_str(&dedup_out.result_json).unwrap();
         assert_eq!(dedup_val["deduplicated"], json!(true));
         assert_eq!(captured_params.lock().await.len(), 2, "idempotency_key must prevent duplicate browser.act");
 
         // 5. `browser_commit` in `readonly` mode rejects cleanly without invoking browser.act
         let mut ro_req = req.clone();
         ro_req.browser_autonomy = "readonly".into();
-        let (ro_res, ro_err, _) = runner
+        let ro_out = runner
             .execute_tool(&ro_req, "c_ro", "browser_commit", &json!({ "action": "click", "ref": "e2" }), &live)
             .await;
-        assert!(ro_err);
-        assert_eq!(serde_json::from_str::<Value>(&ro_res).unwrap()["error"], json!("browser_autonomy_readonly"));
+        assert!(ro_out.is_err);
+        assert_eq!(serde_json::from_str::<Value>(&ro_out.result_json).unwrap()["error"], json!("browser_autonomy_readonly"));
 
-        // 6. Direct in-daemon routing works with phone_connected = false (zero phone_offline)
+        // 6. Direct in-daemon routing works with phone_connected = false (and untainted `id` alias!)
+        // Clear taint set by browser_interact above to test untainted direct script save/patch/inspect first.
+        {
+            let mut st = live.lock().await;
+            st.tainted = false;
+            st.taint_sources.clear();
+            st.pending_approval_rx = None;
+            st.pending_approval_id = None;
+        }
         let mut script_req = req.clone();
         script_req.tools.push(TurnToolSpec { name: "kira_script_save".into(), description: "".into(), input_schema: json!({}) });
         script_req.tools.push(TurnToolSpec { name: "kira_script_inspect".into(), description: "".into(), input_schema: json!({}) });
         script_req.tools.push(TurnToolSpec { name: "kira_script_patch".into(), description: "".into(), input_schema: json!({}) });
-        let (save_res, save_err, _) = runner
-            .execute_tool(&script_req, "c_s1", "kira_script_save", &json!({ "script_id": "demo_s", "runtime": "sh", "source": "echo hello\necho world\n" }), &live)
+        script_req.tools.push(TurnToolSpec { name: "tool_batch".into(), description: "".into(), input_schema: json!({}) });
+        let save_out = runner
+            .execute_tool(&script_req, "c_s1", "kira_script_save", &json!({ "id": "demo_s", "runtime": "sh", "source": "echo hello\necho world\n" }), &live)
             .await;
-        assert!(!save_err, "in-daemon kira_script_save failed: {save_res}");
-        let (patch_res, patch_err, _) = runner
-            .execute_tool(&script_req, "c_s2", "kira_script_patch", &json!({ "script_id": "demo_s", "old_text": "hello", "new_text": "kira" }), &live)
+        assert!(!save_out.is_err, "in-daemon kira_script_save with `id` alias failed: {}", save_out.result_json);
+        let patch_out = runner
+            .execute_tool(&script_req, "c_s2", "kira_script_patch", &json!({ "id": "demo_s", "old_text": "hello", "new_text": "kira" }), &live)
             .await;
-        assert!(!patch_err, "in-daemon kira_script_patch failed: {patch_res}");
-        let (insp_res, insp_err, _) = runner
-            .execute_tool(&script_req, "c_s3", "kira_script_inspect", &json!({ "script_id": "demo_s", "part": "source" }), &live)
+        assert!(!patch_out.is_err, "in-daemon kira_script_patch with `id` alias failed: {}", patch_out.result_json);
+        let insp_out = runner
+            .execute_tool(&script_req, "c_s3", "kira_script_inspect", &json!({ "id": "demo_s", "part": "source" }), &live)
             .await;
-        assert!(!insp_err, "in-daemon kira_script_inspect failed: {insp_res}");
-        assert!(insp_res.contains("echo kira"));
+        assert!(!insp_out.is_err, "in-daemon kira_script_inspect with `id` alias failed: {}", insp_out.result_json);
+        assert!(insp_out.result_json.contains("echo kira"));
+        assert!(!live.lock().await.tainted, "script inspect/save/patch must not taint turn");
+
+        // 7. In-daemon `tool_batch` with `kira_script_inspect` stays untainted and honors honest error status.
+        let batch_ok = runner
+            .execute_tool(
+                &script_req,
+                "c_b1",
+                "tool_batch",
+                &json!({
+                    "mode": "parallel",
+                    "calls": [
+                        { "id": "insp", "tool": "kira_script_inspect", "args": { "id": "demo_s", "part": "source" } }
+                    ]
+                }),
+                &live,
+            )
+            .await;
+        assert!(!batch_ok.is_err, "tool_batch inspect should succeed: {}", batch_ok.result_json);
+        assert!(!batch_ok.tainted, "read-only tool_batch must NOT taint");
+        assert!(!live.lock().await.tainted, "turn must stay untainted after read-only tool_batch");
+
+        // 8. `tool_batch` with all failing items sets `is_err = true` and `ok = false`.
+        let batch_fail = runner
+            .execute_tool(
+                &script_req,
+                "c_b2",
+                "tool_batch",
+                &json!({
+                    "mode": "sequence",
+                    "calls": [
+                        { "id": "missing", "tool": "kira_script_inspect", "args": { "id": "does_not_exist" } }
+                    ]
+                }),
+                &live,
+            )
+            .await;
+        assert!(batch_fail.is_err, "tool_batch with 0 succeeded must set is_err=true");
+        let bf_val: Value = serde_json::from_str(&batch_fail.result_json).unwrap();
+        assert_eq!(bf_val["ok"], json!(false));
+        assert_eq!(bf_val["status"], json!("error"));
+
+        // 9. Tainted `kira_script_patch` escalates to persisted HITL diff approval (never executes silently).
+        live.lock().await.tainted = true;
+        let tainted_patch = runner
+            .execute_tool(
+                &script_req,
+                "c_s4",
+                "kira_script_patch",
+                &json!({ "id": "demo_s", "old_text": "kira", "new_text": "pwned" }),
+                &live,
+            )
+            .await;
+        assert!(tainted_patch.is_err);
+        let tp_val: Value = serde_json::from_str(&tainted_patch.result_json).unwrap();
+        assert_eq!(tp_val["status"], json!("require_hitl"));
+        assert!(tp_val["effect_id"].as_str().is_some());
+
+        // 10. Browser events logged to daemon_event_log are readable via `handle_logs_read(source: "browser")`.
+        let br_logs = crate::server::handle_logs_read(&runner.db, &json!({ "source": "browser", "limit": 10 }))
+            .await
+            .unwrap();
+        let br_entries = br_logs["entries"].as_array().unwrap();
+        assert!(!br_entries.is_empty(), "browser calls must emit browser.* events readable by daemon_logs_read");
+    }
+
+    #[tokio::test]
+    async fn repeat_error_circuit_breaker_and_empty_response_retry_preserve_progress() {
+        use axum::{routing::post, Router};
+
+        // 1. Repeat-error circuit breaker trips after 3 identical error codes (`status == "paused"`).
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let cc_ref = Arc::clone(&call_count);
+        let breaker_app = Router::new().route(
+            "/v1beta/models/gemini-4-helium:streamGenerateContent",
+            post(move || {
+                let c = Arc::clone(&cc_ref);
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 5 {
+                        let ev = json!({
+                            "candidates": [{
+                                "content": {
+                                    "parts": [{
+                                        "functionCall": {
+                                            "id": format!("call_brk_{n}"),
+                                            "name": "kira_script_inspect",
+                                            "args": { "id": "missing_script", "offset": n * 10 }
+                                        }
+                                    }]
+                                }
+                            }]
+                        });
+                        format!("data: {ev}\n\n")
+                    } else {
+                        let ev = json!({
+                            "candidates": [{
+                                "content": { "parts": [{ "text": "Paused because missing_script was not found." }] }
+                            }]
+                        });
+                        format!("data: {ev}\n\n")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, breaker_app).await; });
+
+        let db = DaemonDb::open_in_memory().unwrap();
+        let vault = Arc::new(DaemonVault::new_unlocked("node_brk".into(), [0x77u8; 32]));
+        let sealed = vault.seal_grant("g_brk", LLM_PROVIDER_GRANT_SCOPE, b"test-key").unwrap();
+        db.upsert_vault_grant(VaultGrantRow {
+            grant_id: "g_brk".into(),
+            scope: LLM_PROVIDER_GRANT_SCOPE.into(),
+            label: "Gemini".into(),
+            provider_or_server: "gem_brk".into(),
+            nonce_hex: sealed.nonce_hex,
+            ciphertext_b64: sealed.ciphertext_b64,
+            expires_at: None,
+            created_at: now_unix_millis(),
+            revoked: false,
+        })
+        .await
+        .unwrap();
+        let mcp = Arc::new(McpSupervisor::new(db.clone(), vault.clone()));
+        let sched = Arc::new(RoutineScheduler::new(db.clone(), vault.clone(), mcp.clone(), "http://127.0.0.1:11434".into()));
+        let runner = TurnRunner::new(db.clone(), vault.clone(), mcp.clone(), sched.clone(), Arc::new(NoopBrowserHandler));
+
+        runner
+            .start_turn(TurnStartRequest {
+                turn_id: "turn_breaker_1".into(),
+                space_id: "sp_1".into(),
+                chat_id: "ch_brk".into(),
+                trigger_msg_id: None,
+                assistant_msg_id: "a_brk".into(),
+                chat_title: None,
+                dialect: "gemini".into(),
+                base_url: format!("http://{addr}/v1beta"),
+                model_id: "gemini-4-helium".into(),
+                provider_label: None,
+                provider_key: "gem_brk".into(),
+                system_prompt: "Test".into(),
+                messages: vec![TurnInputMessage { role: "user".into(), text: "inspect".into() }],
+                tools: vec![TurnToolSpec { name: "kira_script_inspect".into(), description: "".into(), input_schema: json!({}) }],
+                max_steps: 20,
+                thinking_effort: None,
+                ephemeral: false,
+                notify_policy: "approvals_errors_only".into(),
+                notify_threshold_secs: 15,
+                phone_connected: true,
+                browser_autonomy: "ask".into(),
+                approval_policy: None,
+            })
+            .await
+            .unwrap();
+
+        let mut poll = json!({});
+        let mut cursor = 0u64;
+        for _ in 0..40 {
+            poll = runner.poll_turn("turn_breaker_1", cursor, 2_000).await.unwrap();
+            cursor = poll["lastDeltaSeq"].as_u64().unwrap_or(cursor);
+            if poll["finished"] == json!(true) {
+                break;
+            }
+        }
+        assert_eq!(poll["status"], json!("paused"), "poll={poll}");
+        assert_eq!(poll["pausedReason"], json!("repeat_error_breaker"), "poll={poll}");
+        assert_eq!(poll["canContinue"], json!(true));
+        assert_eq!(poll["steps"], json!(3), "breaker must stop on the 3rd repeated error, not burn 20 steps");
+        srv.abort();
+
+        // 2. Empty response after completed tool step retries and preserves progress as `paused` (`canContinue = true`).
+        let empty_calls = Arc::new(AtomicUsize::new(0));
+        let ec_ref = Arc::clone(&empty_calls);
+        let empty_app = Router::new().route(
+            "/v1beta/models/gemini-4-helium:streamGenerateContent",
+            post(move || {
+                let c = Arc::clone(&ec_ref);
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        let ev = json!({
+                            "candidates": [{
+                                "content": {
+                                    "parts": [{
+                                        "functionCall": {
+                                            "id": "call_ok_1",
+                                            "name": "daemon_host_status",
+                                            "args": {}
+                                        }
+                                    }]
+                                }
+                            }]
+                        });
+                        format!("data: {ev}\n\n")
+                    } else {
+                        // Simulate content filter empty response (no retry sleep needed when SAFETY).
+                        let ev = json!({
+                            "candidates": [{ "finishReason": "SAFETY" }]
+                        });
+                        format!("data: {ev}\n\n")
+                    }
+                }
+            }),
+        );
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move { let _ = axum::serve(listener2, empty_app).await; });
+
+        runner
+            .start_turn(TurnStartRequest {
+                turn_id: "turn_empty_preserve_1".into(),
+                space_id: "sp_1".into(),
+                chat_id: "ch_emp".into(),
+                trigger_msg_id: None,
+                assistant_msg_id: "a_emp".into(),
+                chat_title: None,
+                dialect: "gemini".into(),
+                base_url: format!("http://{addr2}/v1beta"),
+                model_id: "gemini-4-helium".into(),
+                provider_label: None,
+                provider_key: "gem_brk".into(),
+                system_prompt: "Test".into(),
+                messages: vec![TurnInputMessage { role: "user".into(), text: "status".into() }],
+                tools: vec![TurnToolSpec { name: "daemon_host_status".into(), description: "".into(), input_schema: json!({}) }],
+                max_steps: 5,
+                thinking_effort: None,
+                ephemeral: false,
+                notify_policy: "approvals_errors_only".into(),
+                notify_threshold_secs: 15,
+                phone_connected: true,
+                browser_autonomy: "ask".into(),
+                approval_policy: None,
+            })
+            .await
+            .unwrap();
+
+        let mut poll2 = json!({});
+        let mut cursor2 = 0u64;
+        for _ in 0..40 {
+            poll2 = runner.poll_turn("turn_empty_preserve_1", cursor2, 2_000).await.unwrap();
+            cursor2 = poll2["lastDeltaSeq"].as_u64().unwrap_or(cursor2);
+            if poll2["finished"] == json!(true) {
+                break;
+            }
+        }
+        assert_eq!(poll2["status"], json!("paused"), "poll2={poll2}");
+        assert_eq!(poll2["pausedReason"], json!("content_filtered"), "poll2={poll2}");
+        assert_eq!(poll2["canContinue"], json!(true));
+        assert!(!poll2["replyText"].as_str().unwrap_or("").is_empty());
+        let synced = db.pull_chat_sync_events(0, Some("ch_emp".into()), 10).await.unwrap();
+        assert_eq!(synced.len(), 1, "paused turn with completed tools must persist chat_sync_events row");
+        srv2.abort();
     }
 
     #[test]
