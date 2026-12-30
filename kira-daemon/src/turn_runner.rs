@@ -2330,7 +2330,12 @@ impl TurnRunner {
                             .await
                             .ok()
                             .flatten()
-                            .and_then(|g| self.vault.unseal_utf8(&g.sealed()).ok())
+                            .and_then(|g| {
+                                self.vault
+                                    .open_grant(&g.grant_id, &g.scope, &g.sealed())
+                                    .ok()
+                                    .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                            })
                     } else {
                         None
                     }
@@ -7016,8 +7021,8 @@ mod opencode_header_tests {
     #[tokio::test]
     async fn dry_run_script_patch_never_requires_hitl_even_when_tainted() {
         let db = DaemonDb::open_in_memory().unwrap();
-        let identity = crate::crypto::HostIdentity::generate().unwrap();
-        let vault = Arc::new(DaemonVault::new_local_key(identity.node_id.clone(), [7u8; 32]));
+        let identity = crate::crypto::HostIdentity::from_seed([7u8; 32]);
+        let vault = Arc::new(DaemonVault::new_unlocked(identity.node_id.clone(), [7u8; 32]));
         let mcp = Arc::new(McpSupervisor::new(db.clone(), vault.clone()));
         let sched = Arc::new(RoutineScheduler::new(
             db.clone(),

@@ -695,7 +695,7 @@ async fn handle_rpc(State(state): State<Arc<AppState>>, req: Request<Body>) -> R
 }
 
 async fn dispatch_rpc(
-    state: &AppState,
+    state: &Arc<AppState>,
     method: &str,
     params: Value,
 ) -> Result<Value, (StatusCode, &'static str, String)> {
@@ -4935,7 +4935,13 @@ async fn execute_approved_effect(
                         .await
                         .ok()
                         .flatten()
-                        .and_then(|g| state.vault.unseal_utf8(&g.sealed()).ok())
+                        .and_then(|g| {
+    state
+        .vault
+        .open_grant(&g.grant_id, &g.scope, &g.sealed())
+        .ok()
+        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+})
                 } else {
                     None
                 }
@@ -5051,7 +5057,13 @@ async fn handle_inbound_trigger(
             .await
             .ok()
             .flatten()
-            .and_then(|g| state.vault.unseal_utf8(&g.sealed()).ok())
+            .and_then(|g| {
+    state
+        .vault
+        .open_grant(&g.grant_id, &g.scope, &g.sealed())
+        .ok()
+        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+})
     } else {
         None
     };

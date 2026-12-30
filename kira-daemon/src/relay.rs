@@ -562,17 +562,15 @@ async fn run_outbound_relay_session(state: Arc<AppState>, ws_url: &str) -> Resul
                                 builder = builder.header("x-kira-signature", s);
                             }
                             let (status, resp_body) = match builder.body(Body::from(body_str)) {
-                                Ok(http_req) => match router.oneshot(http_req).await {
-                                    Ok(resp) => {
-                                        let code = resp.status().as_u16();
-                                        let b = to_bytes(resp.into_body(), 256 * 1024)
-                                            .await
-                                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                                            .unwrap_or_default();
-                                        (code, b)
-                                    }
-                                    Err(e) => (500u16, json!({ "error": e.to_string() }).to_string()),
-                                },
+                                Ok(http_req) => {
+                                    let Ok(resp) = router.oneshot(http_req).await;
+                                    let code = resp.status().as_u16();
+                                    let b = to_bytes(resp.into_body(), 256 * 1024)
+                                        .await
+                                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                                        .unwrap_or_default();
+                                    (code, b)
+                                }
                                 Err(e) => (400u16, json!({ "error": e.to_string() }).to_string()),
                             };
                             let frame = json!({
