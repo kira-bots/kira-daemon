@@ -104,7 +104,11 @@ impl AppState {
             browser_arc.clone(),
             config.data_dir.clone(),
         );
-        scheduler.attach_turn_runner(Arc::clone(&turn_runner));
+        let turn_runner_for_sched = Arc::clone(&turn_runner);
+        scheduler.attach_turn_starter(Arc::new(move |req| {
+            let runner = Arc::clone(&turn_runner_for_sched);
+            Box::pin(async move { runner.start_turn(req).await })
+        }));
         let loopback_token = load_or_create_loopback_token(&config.data_dir);
         Arc::new(Self {
             config,

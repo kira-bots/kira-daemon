@@ -68,7 +68,17 @@ export interface RelayDaemonResponseFrame {
   error?: string;
 }
 
+export interface RelayTriggerResponseFrame {
+  type: "trigger_resp";
+  reqId: string;
+  nodeId: string;
+  status: number;
+  body: string;
+}
+
 const NODE_ID_RE = /^node_[0-9a-f]{16}$/;
+const TRIGGER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_TRIGGER_BODY_BYTES = 256 * 1024;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 const HEX_128_RE = /^[0-9a-f]{128}$/;
 const HEX_RE = /^[0-9a-f]*$/i;
@@ -353,6 +363,13 @@ interface PendingRelayRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface PendingTriggerRequest {
+  daemonWs: WebSocket;
+  resolve: (resp: RelayTriggerResponseFrame) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /**
  * Per-`node_id` Hibernatable Durable Object room binding a verified `kira-daemon` outbound WebSocket
  * and forwarding opaque E2EE client envelopes with zero plaintext access.
@@ -363,6 +380,7 @@ export class DaemonRelayRoom {
   private readonly verifiedNodeIds = new Map<WebSocket, string>();
   private readonly closedSockets = new WeakSet<WebSocket>();
   private readonly pendingRequests = new Map<string, PendingRelayRequest>();
+  private readonly pendingTriggers = new Map<string, PendingTriggerRequest>();
   private readonly limiter = new SlidingWindowLimiter();
   private readonly state: DurableObjectStateLike;
   private readonly env: Partial<DaemonRelayEnv>;
@@ -450,6 +468,13 @@ export class DaemonRelayRoom {
         pending.reject(new Error(reason));
       }
     }
+    for (const [reqId, pending] of this.pendingTriggers) {
+      if (pending.daemonWs === ws) {
+        clearTimeout(pending.timer);
+        this.pendingTriggers.delete(reqId);
+        pending.reject(new Error(reason));
+      }
+    }
   }
 
   private evictExcessPendingSockets(nodeId: string): void {
@@ -527,6 +552,60 @@ export class DaemonRelayRoom {
       return new Response(null, { status: 101, webSocket: clientWs } as ResponseInit & { webSocket: WebSocket });
     }
 
+    if (kind === "trigger" && request.method === "POST") {
+      const triggerId = parts[3] ?? "";
+      if (parts.length !== 4 || !TRIGGER_ID_RE.test(triggerId)) {
+        return jsonResponse({ error: "invalid_trigger_id" }, 400);
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      const limit = parsePositiveIntEnv(this.env.RATE_LIMIT_MAX_PER_MIN, DEFAULT_RATE_LIMIT_PER_MIN);
+      const clientIp = getClientIp(request);
+      if (clientIp && !this.limiter.allow(`trig_ip:${clientIp}`, nowSec, limit)) {
+        return jsonResponse({ error: "rate_limited" }, 429);
+      }
+      if (!this.limiter.allow(`trig_node:${nodeId}:${triggerId}`, nowSec, limit)) {
+        return jsonResponse({ error: "rate_limited" }, 429);
+      }
+      const daemonWs = this.activeDaemonSocket();
+      if (!daemonWs) {
+        return jsonResponse({ error: "daemon_offline", nodeId }, 503);
+      }
+      const bodyResult = await readBoundedText(request, MAX_TRIGGER_BODY_BYTES);
+      if (!bodyResult.ok) {
+        return jsonResponse({ error: "payload_too_large" }, 413);
+      }
+      if (this.pendingTriggers.size >= MAX_PENDING_REQUESTS) {
+        return jsonResponse({ error: "too_many_pending_requests", nodeId }, 503);
+      }
+      const reqId = `trig_${randomHex(12)}`;
+      const timeoutMs = parsePositiveIntEnv(this.env.RELAY_TIMEOUT_MS, DEFAULT_RELAY_TIMEOUT_MS);
+      const authorization = request.headers.get("authorization") ?? undefined;
+      const signature =
+        request.headers.get("x-kira-signature") ??
+        request.headers.get("x-hub-signature-256") ??
+        undefined;
+      try {
+        const resp = await this.forwardTriggerToDaemon(
+          daemonWs,
+          reqId,
+          triggerId,
+          bodyResult.text || "{}",
+          authorization,
+          signature,
+          timeoutMs,
+        );
+        return new Response(resp.body || "{}", {
+          status: resp.status >= 100 && resp.status <= 599 ? resp.status : 502,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "trigger_relay_error";
+        const status = msg === "relay_timeout" ? 504 : 502;
+        logEvent("warn", "trigger_forward_failed", { nodeId, reason: msg, status });
+        return jsonResponse({ error: msg, nodeId }, status);
+      }
+    }
+
     if (kind === "relay" && request.method === "POST") {
       const nowSec = Math.floor(Date.now() / 1000);
       const limit = parsePositiveIntEnv(this.env.RATE_LIMIT_MAX_PER_MIN, DEFAULT_RATE_LIMIT_PER_MIN);
@@ -596,6 +675,41 @@ export class DaemonRelayRoom {
     }
 
     return jsonResponse({ error: "method_not_allowed" }, 405);
+  }
+
+  private forwardTriggerToDaemon(
+    daemonWs: WebSocket,
+    reqId: string,
+    triggerId: string,
+    body: string,
+    authorization: string | undefined,
+    signature: string | undefined,
+    timeoutMs: number,
+  ): Promise<RelayTriggerResponseFrame> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingTriggers.delete(reqId);
+        reject(new Error("relay_timeout"));
+      }, timeoutMs);
+      this.pendingTriggers.set(reqId, { daemonWs, resolve, reject, timer });
+      try {
+        daemonWs.send(
+          JSON.stringify({
+            type: "trigger_req",
+            reqId,
+            triggerId,
+            body,
+            ...(authorization ? { authorization } : {}),
+            ...(signature ? { signature } : {}),
+          }),
+        );
+      } catch {
+        clearTimeout(timer);
+        this.pendingTriggers.delete(reqId);
+        this.webSocketClose(daemonWs);
+        reject(new Error("daemon_send_failed"));
+      }
+    });
   }
 
   private forwardToDaemon(
@@ -730,6 +844,24 @@ export class DaemonRelayRoom {
       return;
     }
 
+    if (kind === "trigger_resp" && this.isVerifiedSocket(ws)) {
+      const att = this.readAttachment(ws);
+      const expectedNodeId = att?.nodeId ?? this.verifiedNodeIds.get(ws);
+      if (!expectedNodeId) return;
+      const reqId = typeof msg.reqId === "string" ? msg.reqId : "";
+      const respNodeId = typeof msg.nodeId === "string" ? msg.nodeId : "";
+      const status = typeof msg.status === "number" && Number.isFinite(msg.status) ? Math.floor(msg.status) : 502;
+      const body = typeof msg.body === "string" ? msg.body.slice(0, MAX_TRIGGER_BODY_BYTES) : "{}";
+      if (!reqId || respNodeId !== expectedNodeId) return;
+      const pending = this.pendingTriggers.get(reqId);
+      if (pending && pending.daemonWs === ws) {
+        clearTimeout(pending.timer);
+        this.pendingTriggers.delete(reqId);
+        pending.resolve({ type: "trigger_resp", reqId, nodeId: expectedNodeId, status, body });
+      }
+      return;
+    }
+
     if (kind === "relay_resp" && this.isVerifiedSocket(ws)) {
       const att = this.readAttachment(ws);
       const expectedNodeId = att?.nodeId ?? this.verifiedNodeIds.get(ws);
@@ -777,6 +909,11 @@ export class DaemonRelayRoom {
         p.reject(new Error("daemon_disconnected"));
         this.pendingRequests.delete(reqId);
       }
+      for (const [reqId, p] of this.pendingTriggers) {
+        clearTimeout(p.timer);
+        p.reject(new Error("daemon_disconnected"));
+        this.pendingTriggers.delete(reqId);
+      }
     }
   }
 
@@ -792,7 +929,10 @@ export default {
       return jsonResponse({ status: "ok", protocol: "kira-link-v1" });
     }
     const parts = url.pathname.split("/").filter(Boolean);
-    if (parts.length === 3 && parts[0] === "v1" && ["node", "relay", "status"].includes(parts[1])) {
+    if (
+      (parts.length === 3 && parts[0] === "v1" && ["node", "relay", "status"].includes(parts[1])) ||
+      (parts.length === 4 && parts[0] === "v1" && parts[1] === "trigger")
+    ) {
       const nodeId = parts[2];
       if (!NODE_ID_RE.test(nodeId)) {
         return jsonResponse({ error: "invalid_node_id" }, 400);

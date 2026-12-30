@@ -540,6 +540,21 @@ pub struct DaemonPushEvent {
     pub priority: Option<String>,
 }
 
+/// Type-erased launcher used by `RoutineScheduler` to start 24/7 headless turns without
+/// creating a recursive async future cycle with `TurnRunner`.
+pub type HeadlessTurnStarter = Arc<
+    dyn Fn(
+            crate::turn_runner::TurnStartRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Value, (axum::http::StatusCode, &'static str, String)>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 /// 24/7 persistent routine scheduler & multi-step runner.
 pub struct RoutineScheduler {
     node_id: String,
@@ -549,7 +564,7 @@ pub struct RoutineScheduler {
     http: reqwest::Client,
     push_lock: Arc<tokio::sync::Mutex<()>>,
     device_presence: Arc<std::sync::RwLock<std::collections::HashMap<String, DeviceForegroundPresence>>>,
-    turn_runner: std::sync::OnceLock<Arc<crate::turn_runner::TurnRunner>>,
+    turn_starter: std::sync::OnceLock<HeadlessTurnStarter>,
     ollama_base_url: String,
     stale_grace_ms: i64,
     deferred_grace_ms: u64,
@@ -1131,17 +1146,17 @@ impl RoutineScheduler {
             http,
             push_lock: Arc::new(tokio::sync::Mutex::new(())),
             device_presence: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-            turn_runner: std::sync::OnceLock::new(),
+            turn_starter: std::sync::OnceLock::new(),
             ollama_base_url,
             stale_grace_ms: DEFAULT_STALE_GRACE_MS,
             deferred_grace_ms: 12_000,
         }
     }
 
-    /// Attaches the daemon's `TurnRunner` so routines configured with `action_mode`
+    /// Attaches a type-erased headless turn launcher so routines configured with `action_mode`
     /// (`wake_agent` | `spawn_thread` | `send_to_thread`) can run 24/7 headless agent turns.
-    pub fn attach_turn_runner(&self, runner: Arc<crate::turn_runner::TurnRunner>) {
-        let _ = self.turn_runner.set(runner);
+    pub fn attach_turn_starter(&self, starter: HeadlessTurnStarter) {
+        let _ = self.turn_starter.set(starter);
     }
 
     /// Returns true if any paired phone device actively polled the daemon in the foreground
@@ -2070,7 +2085,7 @@ impl RoutineScheduler {
         event_payload: &str,
         now_ms: i64,
     ) {
-        let Some(runner) = self.turn_runner.get().cloned() else {
+        let Some(starter) = self.turn_starter.get().cloned() else {
             return;
         };
         let autonomy = crate::autonomy::load_autonomy_config(&self.db).await;
@@ -2316,7 +2331,7 @@ impl RoutineScheduler {
         let cid_bg = chat_id.clone();
         let tid_bg = turn_id.clone();
         tokio::spawn(async move {
-            match runner.start_turn(req).await {
+            match (starter)(req).await {
                 Ok(_) => {
                     let _ = db_bg
                         .append_event(
