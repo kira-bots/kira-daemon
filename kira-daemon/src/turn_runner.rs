@@ -6552,6 +6552,7 @@ mod tests {
         assert_eq!(bf_val["status"], json!("error"));
 
         // 9. Tainted `kira_script_patch` escalates to persisted HITL diff approval (never executes silently).
+        script_req.approval_policy = None;
         live.lock().await.tainted = true;
         let tainted_patch = runner
             .execute_tool(
