@@ -2248,15 +2248,10 @@ impl TurnRunner {
                     .await
                 {
                     Ok(v) => {
-                        // P1-20: Propagate MCP `isError` / `is_error` cleanly instead of marking failures as ok!
-                        let mcp_err = v
-                            .get("isError")
-                            .or_else(|| v.get("is_error"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        // P1-20: Propagate MCP `is_error` cleanly instead of marking failures as ok!
                         ExecutedToolOutput {
                             result_json: serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()),
-                            is_err: mcp_err,
+                            is_err: v.is_error,
                             partial_failure: false,
                             tainted: true,
                             approval_timed_out: false,
@@ -2384,7 +2379,7 @@ impl TurnRunner {
                             .ok()
                             .flatten()
                             .and_then(|g| {
-                                let not_revoked = g.revoked_at.is_none();
+                                let not_revoked = !g.revoked;
                                 let not_expired = g.expires_at.map(|exp| exp > now_s).unwrap_or(true);
                                 let valid_scope = g.scope == "connector" || g.scope == "webhook";
                                 if not_revoked && not_expired && valid_scope {

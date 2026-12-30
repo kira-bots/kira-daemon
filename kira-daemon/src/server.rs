@@ -937,7 +937,7 @@ async fn dispatch_rpc(
                 })
                 .await;
             let secret_sha256 = hex::encode(sha2::Sha256::digest(secret_plain.as_bytes()));
-            let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+            let triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
             let rec = crate::autonomy::InboundTriggerRecord {
                 trigger_id: trigger_id.clone(),
                 label,
@@ -966,7 +966,7 @@ async fn dispatch_rpc(
         }
         "triggers.delete" => {
             let trigger_id = required_str_any(&params, &["triggerId", "trigger_id", "id"])?.to_string();
-            let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+            let triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
             let removed = triggers.remove(&trigger_id).is_some();
             crate::autonomy::save_inbound_triggers(&state.db, &triggers)
                 .await
@@ -5111,7 +5111,7 @@ async fn execute_approved_effect(
                 if let Some(ref gid) = conn.secret_grant_id {
                     let now_s = now_unix_secs();
                     state.db.get_vault_grant(gid.clone()).await.ok().flatten().and_then(|g| {
-                        let not_revoked = g.revoked_at.is_none();
+                        let not_revoked = !g.revoked;
                         let not_expired = g.expires_at.map(|exp| exp > now_s).unwrap_or(true);
                         let valid_scope = g.scope == "connector" || g.scope == "webhook";
                         if not_revoked && not_expired && valid_scope {
@@ -5180,7 +5180,7 @@ async fn handle_inbound_trigger(
         Ok(b) => b,
         Err(e) => return api_error(StatusCode::PAYLOAD_TOO_LARGE, &e.to_string()),
     };
-    let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+    let triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
     let Some(trigger) = triggers.get(&trigger_id).cloned() else {
         return api_error(StatusCode::NOT_FOUND, "unknown trigger_id");
     };
