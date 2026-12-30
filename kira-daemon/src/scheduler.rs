@@ -2309,40 +2309,46 @@ impl RoutineScheduler {
             .db
             .record_routine_agent_turn(routine.routine_id.clone(), turn_id.clone(), now_ms)
             .await;
-        match runner.start_turn(req).await {
-            Ok(_) => {
-                let _ = self
-                    .db
-                    .append_event(
-                        "routine.agent_woken",
-                        Some(occurrence_id.to_string()),
-                        Some(chat_id),
-                        json!({
-                            "routine_id": routine.routine_id,
-                            "turn_id": turn_id,
-                            "action_mode": cfg.action_mode,
-                        })
-                        .to_string(),
-                    )
-                    .await;
+        let db_bg = self.db.clone();
+        let occ_bg = occurrence_id.to_string();
+        let rid_bg = routine.routine_id.clone();
+        let mode_bg = cfg.action_mode.clone();
+        let cid_bg = chat_id.clone();
+        let tid_bg = turn_id.clone();
+        tokio::spawn(async move {
+            match runner.start_turn(req).await {
+                Ok(_) => {
+                    let _ = db_bg
+                        .append_event(
+                            "routine.agent_woken",
+                            Some(occ_bg),
+                            Some(cid_bg),
+                            json!({
+                                "routine_id": rid_bg,
+                                "turn_id": tid_bg,
+                                "action_mode": mode_bg,
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                }
+                Err((_, code, msg)) => {
+                    let _ = db_bg
+                        .append_event(
+                            "routine.agent_failed",
+                            Some(occ_bg),
+                            Some(cid_bg),
+                            json!({
+                                "routine_id": rid_bg,
+                                "error_code": code,
+                                "message": msg,
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                }
             }
-            Err((_, code, msg)) => {
-                let _ = self
-                    .db
-                    .append_event(
-                        "routine.agent_failed",
-                        Some(occurrence_id.to_string()),
-                        Some(chat_id),
-                        json!({
-                            "routine_id": routine.routine_id,
-                            "error_code": code,
-                            "message": msg,
-                        })
-                        .to_string(),
-                    )
-                    .await;
-            }
-        }
+        });
     }
 
     pub async fn dispatch_event_push(&self, ev: DaemonPushEvent) -> PushDispatchSummary {
