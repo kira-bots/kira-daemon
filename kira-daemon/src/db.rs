@@ -235,6 +235,7 @@ pub struct ChatSyncEventRow {
     pub client_msg_id: Option<String>,
     pub role: String,
     pub text: String,
+    #[serde(default = "default_chat_sync_state")]
     pub state: String,
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -292,6 +293,120 @@ pub struct DaemonTurnRow {
 
 fn default_turn_steps() -> i64 {
     1
+}
+
+fn default_chat_sync_state() -> String {
+    "complete".to_string()
+}
+
+/// Persisted headless 24/7 agent runtime configuration for a daemon routine.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineAgentConfig {
+    /// `"notify"` (default) | `"wake_agent"` | `"spawn_thread"` | `"send_to_thread"`
+    #[serde(default = "default_action_mode")]
+    pub action_mode: String,
+    /// `"main"` | explicit `chat_id` | `"new"`
+    #[serde(default)]
+    pub target_thread: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub agent_autonomy_profile: Option<String>,
+    #[serde(default)]
+    pub allowed_senders: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default = "default_max_turns_per_hour")]
+    pub max_turns_per_hour: i64,
+    #[serde(default = "default_max_thread_spawn_depth")]
+    pub max_thread_spawn_depth: i64,
+}
+
+fn default_action_mode() -> String {
+    "notify".to_string()
+}
+
+fn default_max_turns_per_hour() -> i64 {
+    20
+}
+
+fn default_max_thread_spawn_depth() -> i64 {
+    2
+}
+
+impl RoutineAgentConfig {
+    pub fn is_agent_action(&self) -> bool {
+        matches!(
+            self.action_mode.trim().to_ascii_lowercase().as_str(),
+            "wake_agent" | "spawn_thread" | "send_to_thread"
+        )
+    }
+}
+
+/// Synced thread metadata mirrored between phone and daemon for 24/7 headless orchestration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedThreadRow {
+    pub chat_id: String,
+    pub space_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default = "default_thread_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub parent_chat_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub sync_cursor: i64,
+}
+
+fn default_thread_kind() -> String {
+    "thread".to_string()
+}
+
+/// Synced productivity/app domain record (notes, checklists, reminders, life_hub, memory, calendar, calendar_mutations).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedDomainItemRow {
+    pub domain: String,
+    pub item_id: String,
+    pub space_id: String,
+    pub payload_json: String,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub sync_cursor: i64,
+    #[serde(default = "default_sync_source")]
+    pub source: String,
+}
+
+fn default_sync_source() -> String {
+    "daemon".to_string()
 }
 
 enum DbCommand {
@@ -587,6 +702,72 @@ enum DbCommand {
     },
     CheckpointWal {
         reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    UpsertRoutineAgentConfig {
+        routine_id: String,
+        config: RoutineAgentConfig,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    GetRoutineAgentConfig {
+        routine_id: String,
+        reply: oneshot::Sender<Result<Option<RoutineAgentConfig>, DbError>>,
+    },
+    RecordRoutineAgentTurn {
+        routine_id: String,
+        turn_id: String,
+        created_at: i64,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    CountRoutineAgentTurnsSince {
+        routine_id: String,
+        since_ms: i64,
+        reply: oneshot::Sender<Result<i64, DbError>>,
+    },
+    UpsertSyncedThread {
+        thread: SyncedThreadRow,
+        reply: oneshot::Sender<Result<SyncedThreadRow, DbError>>,
+    },
+    GetSyncedThread {
+        chat_id: String,
+        reply: oneshot::Sender<Result<Option<SyncedThreadRow>, DbError>>,
+    },
+    ListSyncedThreads {
+        space_id: Option<String>,
+        include_archived: bool,
+        reply: oneshot::Sender<Result<Vec<SyncedThreadRow>, DbError>>,
+    },
+    PullSyncedThreadsAfter {
+        after_cursor: i64,
+        space_id: Option<String>,
+        limit: i64,
+        reply: oneshot::Sender<Result<Vec<SyncedThreadRow>, DbError>>,
+    },
+    UpsertSyncedDomainItem {
+        item: SyncedDomainItemRow,
+        reply: oneshot::Sender<Result<SyncedDomainItemRow, DbError>>,
+    },
+    GetSyncedDomainItem {
+        domain: String,
+        item_id: String,
+        reply: oneshot::Sender<Result<Option<SyncedDomainItemRow>, DbError>>,
+    },
+    ListSyncedDomainItems {
+        domain: Option<String>,
+        space_id: Option<String>,
+        include_deleted: bool,
+        reply: oneshot::Sender<Result<Vec<SyncedDomainItemRow>, DbError>>,
+    },
+    PullSyncedDomainItemsAfter {
+        after_cursor: i64,
+        domain: Option<String>,
+        space_id: Option<String>,
+        limit: i64,
+        reply: oneshot::Sender<Result<Vec<SyncedDomainItemRow>, DbError>>,
+    },
+    ListChatSyncEventsForChat {
+        chat_id: String,
+        limit: i64,
+        reply: oneshot::Sender<Result<Vec<ChatSyncEventRow>, DbError>>,
     },
 }
 
@@ -1269,6 +1450,165 @@ impl DaemonDb {
     pub async fn checkpoint_wal(&self) -> Result<(), DbError> {
         self.call(|reply| DbCommand::CheckpointWal { reply }).await
     }
+
+    pub async fn upsert_routine_agent_config(
+        &self,
+        routine_id: String,
+        config: RoutineAgentConfig,
+    ) -> Result<(), DbError> {
+        self.call(|reply| DbCommand::UpsertRoutineAgentConfig {
+            routine_id,
+            config,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn get_routine_agent_config(
+        &self,
+        routine_id: String,
+    ) -> Result<Option<RoutineAgentConfig>, DbError> {
+        self.call(|reply| DbCommand::GetRoutineAgentConfig { routine_id, reply })
+            .await
+    }
+
+    pub async fn record_routine_agent_turn(
+        &self,
+        routine_id: String,
+        turn_id: String,
+        created_at: i64,
+    ) -> Result<(), DbError> {
+        self.call(|reply| DbCommand::RecordRoutineAgentTurn {
+            routine_id,
+            turn_id,
+            created_at,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn count_routine_agent_turns_since(
+        &self,
+        routine_id: String,
+        since_ms: i64,
+    ) -> Result<i64, DbError> {
+        self.call(|reply| DbCommand::CountRoutineAgentTurnsSince {
+            routine_id,
+            since_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn upsert_synced_thread(
+        &self,
+        thread: SyncedThreadRow,
+    ) -> Result<SyncedThreadRow, DbError> {
+        self.call(|reply| DbCommand::UpsertSyncedThread { thread, reply })
+            .await
+    }
+
+    pub async fn get_synced_thread(
+        &self,
+        chat_id: String,
+    ) -> Result<Option<SyncedThreadRow>, DbError> {
+        self.call(|reply| DbCommand::GetSyncedThread { chat_id, reply })
+            .await
+    }
+
+    pub async fn list_synced_threads(
+        &self,
+        space_id: Option<String>,
+        include_archived: bool,
+    ) -> Result<Vec<SyncedThreadRow>, DbError> {
+        self.call(|reply| DbCommand::ListSyncedThreads {
+            space_id,
+            include_archived,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn pull_synced_threads_after(
+        &self,
+        after_cursor: i64,
+        space_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<SyncedThreadRow>, DbError> {
+        self.call(|reply| DbCommand::PullSyncedThreadsAfter {
+            after_cursor,
+            space_id,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn upsert_synced_domain_item(
+        &self,
+        item: SyncedDomainItemRow,
+    ) -> Result<SyncedDomainItemRow, DbError> {
+        self.call(|reply| DbCommand::UpsertSyncedDomainItem { item, reply })
+            .await
+    }
+
+    pub async fn get_synced_domain_item(
+        &self,
+        domain: String,
+        item_id: String,
+    ) -> Result<Option<SyncedDomainItemRow>, DbError> {
+        self.call(|reply| DbCommand::GetSyncedDomainItem {
+            domain,
+            item_id,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_synced_domain_items(
+        &self,
+        domain: Option<String>,
+        space_id: Option<String>,
+        include_deleted: bool,
+    ) -> Result<Vec<SyncedDomainItemRow>, DbError> {
+        self.call(|reply| DbCommand::ListSyncedDomainItems {
+            domain,
+            space_id,
+            include_deleted,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn pull_synced_domain_items_after(
+        &self,
+        after_cursor: i64,
+        domain: Option<String>,
+        space_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<SyncedDomainItemRow>, DbError> {
+        self.call(|reply| DbCommand::PullSyncedDomainItemsAfter {
+            after_cursor,
+            domain,
+            space_id,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_chat_sync_events_for_chat(
+        &self,
+        chat_id: String,
+        limit: i64,
+    ) -> Result<Vec<ChatSyncEventRow>, DbError> {
+        self.call(|reply| DbCommand::ListChatSyncEventsForChat {
+            chat_id,
+            limit,
+            reply,
+        })
+        .await
+    }
 }
 
 fn configure_and_migrate(
@@ -1492,9 +1832,82 @@ fn configure_and_migrate(
         "ALTER TABLE daemon_turns ADD COLUMN steps INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE daemon_turns ADD COLUMN paused_reason TEXT",
         "ALTER TABLE daemon_turns ADD COLUMN can_continue INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE daemon_turns ADD COLUMN client_created_at_ms INTEGER",
     ] {
         let _ = conn.execute(alter, []);
     }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS routine_agent_configs (
+            routine_id TEXT PRIMARY KEY NOT NULL REFERENCES routines(routine_id) ON DELETE CASCADE,
+            config_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS routine_agent_turn_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            routine_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_routine_agent_turn_log_rt
+            ON routine_agent_turn_log(routine_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS synced_threads (
+            chat_id TEXT PRIMARY KEY NOT NULL,
+            space_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            is_main INTEGER NOT NULL DEFAULT 0,
+            kind TEXT NOT NULL DEFAULT 'thread',
+            parent_chat_id TEXT,
+            model_id TEXT,
+            provider TEXT,
+            effort TEXT,
+            system_prompt TEXT,
+            temperature REAL,
+            archived INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            sync_cursor INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_synced_threads_cursor ON synced_threads(sync_cursor);
+        CREATE INDEX IF NOT EXISTS idx_synced_threads_space ON synced_threads(space_id, deleted);
+
+        CREATE TABLE IF NOT EXISTS synced_domain_items (
+            domain TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            space_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            sync_cursor INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'daemon',
+            PRIMARY KEY (domain, item_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_synced_domain_cursor ON synced_domain_items(sync_cursor);
+        CREATE INDEX IF NOT EXISTS idx_synced_domain_lookup ON synced_domain_items(domain, space_id, deleted);",
+    )?;
+
+    // Part A #7 one-time idempotent migration: historical step_limit_reached turns must be `paused`
+    // and resumable, and interrupted turns with prior checkpoints must be marked `can_continue = 1`.
+    let _ = conn.execute(
+        "UPDATE daemon_turns
+         SET status = 'paused', can_continue = 1
+         WHERE paused_reason = 'step_limit_reached' AND status = 'completed'",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE daemon_turns
+         SET can_continue = 1
+         WHERE status IN ('interrupted', 'failed')
+           AND (
+               error_text LIKE '%daemon restarted while turn was running%'
+               OR error_text LIKE '%empty response%'
+           )
+           AND (steps > 0 OR tool_events_json != '[]' OR length(reply_text) > 0)",
+        [],
+    );
     Ok(())
 }
 
@@ -3081,7 +3494,11 @@ fn handle_command(
                     "UPDATE daemon_turns
                      SET status = 'interrupted',
                          finished_at = COALESCE(finished_at, ?1),
-                         error_text = COALESCE(error_text, 'daemon restarted while turn was running')
+                         error_text = COALESCE(error_text, 'daemon restarted while turn was running'),
+                         can_continue = CASE
+                             WHEN steps > 0 OR tool_events_json != '[]' OR length(reply_text) > 0 THEN 1
+                             ELSE can_continue
+                         END
                      WHERE status IN ('running', 'awaiting_approval')",
                     params![now],
                 )?;
@@ -3095,7 +3512,479 @@ fn handle_command(
                 .map_err(DbError::from);
             let _ = reply.send(res);
         }
+        DbCommand::UpsertRoutineAgentConfig {
+            routine_id,
+            config,
+            reply,
+        } => {
+            let now = now_unix_millis();
+            let res = (|| -> Result<(), DbError> {
+                let s = serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string());
+                conn.execute(
+                    "INSERT INTO routine_agent_configs(routine_id, config_json, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(routine_id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at",
+                    params![routine_id, s, now],
+                )?;
+                Ok(())
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::GetRoutineAgentConfig { routine_id, reply } => {
+            let res = (|| -> Result<Option<RoutineAgentConfig>, DbError> {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT config_json FROM routine_agent_configs WHERE routine_id = ?1",
+                        params![routine_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(raw.and_then(|s| serde_json::from_str::<RoutineAgentConfig>(&s).ok()))
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::RecordRoutineAgentTurn {
+            routine_id,
+            turn_id,
+            created_at,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO routine_agent_turn_log(routine_id, turn_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![routine_id, turn_id, created_at],
+                )
+                .map(|_| ())
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
+        DbCommand::CountRoutineAgentTurnsSince {
+            routine_id,
+            since_ms,
+            reply,
+        } => {
+            let res = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM routine_agent_turn_log WHERE routine_id = ?1 AND created_at >= ?2",
+                    params![routine_id, since_ms],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
+        DbCommand::UpsertSyncedThread { mut thread, reply } => {
+            let res = (|| -> Result<SyncedThreadRow, DbError> {
+                let next_cursor: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(sync_cursor), 0) + 1 FROM synced_threads",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if thread.updated_at <= 0 {
+                    thread.updated_at = now_unix_millis();
+                }
+                let existing_updated: Option<i64> = conn
+                    .query_row(
+                        "SELECT updated_at FROM synced_threads WHERE chat_id = ?1",
+                        params![thread.chat_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(prev_ts) = existing_updated {
+                    if thread.updated_at < prev_ts {
+                        // Conflict-safe LWW: keep newer server row.
+                        if let Some(existing) = get_synced_thread_internal(conn, &thread.chat_id)? {
+                            return Ok(existing);
+                        }
+                    }
+                }
+                thread.sync_cursor = next_cursor;
+                conn.execute(
+                    "INSERT INTO synced_threads(
+                        chat_id, space_id, title, is_main, kind, parent_chat_id, model_id, provider,
+                        effort, system_prompt, temperature, archived, pinned, deleted, updated_at, sync_cursor
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        space_id = excluded.space_id,
+                        title = excluded.title,
+                        is_main = excluded.is_main,
+                        kind = excluded.kind,
+                        parent_chat_id = COALESCE(excluded.parent_chat_id, synced_threads.parent_chat_id),
+                        model_id = excluded.model_id,
+                        provider = excluded.provider,
+                        effort = excluded.effort,
+                        system_prompt = excluded.system_prompt,
+                        temperature = excluded.temperature,
+                        archived = excluded.archived,
+                        pinned = excluded.pinned,
+                        deleted = excluded.deleted,
+                        updated_at = excluded.updated_at,
+                        sync_cursor = excluded.sync_cursor",
+                    params![
+                        thread.chat_id,
+                        thread.space_id,
+                        thread.title,
+                        if thread.is_main { 1i64 } else { 0i64 },
+                        thread.kind,
+                        thread.parent_chat_id,
+                        thread.model_id,
+                        thread.provider,
+                        thread.effort,
+                        thread.system_prompt,
+                        thread.temperature,
+                        if thread.archived { 1i64 } else { 0i64 },
+                        if thread.pinned { 1i64 } else { 0i64 },
+                        if thread.deleted { 1i64 } else { 0i64 },
+                        thread.updated_at,
+                        thread.sync_cursor,
+                    ],
+                )?;
+                Ok(thread)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::GetSyncedThread { chat_id, reply } => {
+            let _ = reply.send(get_synced_thread_internal(conn, &chat_id));
+        }
+        DbCommand::ListSyncedThreads {
+            space_id,
+            include_archived,
+            reply,
+        } => {
+            let res = (|| -> Result<Vec<SyncedThreadRow>, DbError> {
+                let mut out = Vec::new();
+                if let Some(sid) = space_id {
+                    let sql = if include_archived {
+                        "SELECT chat_id, space_id, title, is_main, kind, parent_chat_id, model_id, provider, effort, system_prompt, temperature, archived, pinned, deleted, updated_at, sync_cursor
+                         FROM synced_threads WHERE space_id = ?1 AND deleted = 0 ORDER BY is_main DESC, pinned DESC, updated_at DESC"
+                    } else {
+                        "SELECT chat_id, space_id, title, is_main, kind, parent_chat_id, model_id, provider, effort, system_prompt, temperature, archived, pinned, deleted, updated_at, sync_cursor
+                         FROM synced_threads WHERE space_id = ?1 AND deleted = 0 AND archived = 0 ORDER BY is_main DESC, pinned DESC, updated_at DESC"
+                    };
+                    let mut stmt = conn.prepare(sql)?;
+                    for r in stmt.query_map(params![sid], row_to_synced_thread)? {
+                        out.push(r?);
+                    }
+                } else {
+                    let sql = if include_archived {
+                        "SELECT chat_id, space_id, title, is_main, kind, parent_chat_id, model_id, provider, effort, system_prompt, temperature, archived, pinned, deleted, updated_at, sync_cursor
+                         FROM synced_threads WHERE deleted = 0 ORDER BY is_main DESC, pinned DESC, updated_at DESC"
+                    } else {
+                        "SELECT chat_id, space_id, title, is_main, kind, parent_chat_id, model_id, provider, effort, system_prompt, temperature, archived, pinned, deleted, updated_at, sync_cursor
+                         FROM synced_threads WHERE deleted = 0 AND archived = 0 ORDER BY is_main DESC, pinned DESC, updated_at DESC"
+                    };
+                    let mut stmt = conn.prepare(sql)?;
+                    for r in stmt.query_map([], row_to_synced_thread)? {
+                        out.push(r?);
+                    }
+                }
+                Ok(out)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::PullSyncedThreadsAfter {
+            after_cursor,
+            space_id,
+            limit,
+            reply,
+        } => {
+            let clamped = limit.clamp(1, 500);
+            let res = (|| -> Result<Vec<SyncedThreadRow>, DbError> {
+                let mut out = Vec::new();
+                if let Some(sid) = space_id {
+                    let mut stmt = conn.prepare(
+                        "SELECT chat_id, space_id, title, is_main, kind, parent_chat_id, model_id, provider, effort, system_prompt, temperature, archived, pinned, deleted, updated_at, sync_cursor
+                         FROM synced_threads WHERE sync_cursor > ?1 AND space_id = ?2 ORDER BY sync_cursor ASC LIMIT ?3",
+                    )?;
+                    for r in stmt.query_map(params![after_cursor, sid, clamped], row_to_synced_thread)? {
+                        out.push(r?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT chat_id, space_id, title, is_main, kind, parent_chat_id, model_id, provider, effort, system_prompt, temperature, archived, pinned, deleted, updated_at, sync_cursor
+                         FROM synced_threads WHERE sync_cursor > ?1 ORDER BY sync_cursor ASC LIMIT ?2",
+                    )?;
+                    for r in stmt.query_map(params![after_cursor, clamped], row_to_synced_thread)? {
+                        out.push(r?);
+                    }
+                }
+                Ok(out)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::UpsertSyncedDomainItem { mut item, reply } => {
+            let res = (|| -> Result<SyncedDomainItemRow, DbError> {
+                let next_cursor: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(sync_cursor), 0) + 1 FROM synced_domain_items",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if item.updated_at <= 0 {
+                    item.updated_at = now_unix_millis();
+                }
+                let existing_updated: Option<i64> = conn
+                    .query_row(
+                        "SELECT updated_at FROM synced_domain_items WHERE domain = ?1 AND item_id = ?2",
+                        params![item.domain, item.item_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(prev_ts) = existing_updated {
+                    if item.updated_at < prev_ts {
+                        if let Some(existing) = get_synced_domain_item_internal(conn, &item.domain, &item.item_id)? {
+                            return Ok(existing);
+                        }
+                    }
+                }
+                item.sync_cursor = next_cursor;
+                conn.execute(
+                    "INSERT INTO synced_domain_items(domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(domain, item_id) DO UPDATE SET
+                        space_id = excluded.space_id,
+                        payload_json = excluded.payload_json,
+                        deleted = excluded.deleted,
+                        updated_at = excluded.updated_at,
+                        sync_cursor = excluded.sync_cursor,
+                        source = excluded.source",
+                    params![
+                        item.domain,
+                        item.item_id,
+                        item.space_id,
+                        item.payload_json,
+                        if item.deleted { 1i64 } else { 0i64 },
+                        item.updated_at,
+                        item.sync_cursor,
+                        item.source,
+                    ],
+                )?;
+                Ok(item)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::GetSyncedDomainItem {
+            domain,
+            item_id,
+            reply,
+        } => {
+            let _ = reply.send(get_synced_domain_item_internal(conn, &domain, &item_id));
+        }
+        DbCommand::ListSyncedDomainItems {
+            domain,
+            space_id,
+            include_deleted,
+            reply,
+        } => {
+            let res = (|| -> Result<Vec<SyncedDomainItemRow>, DbError> {
+                let mut out = Vec::new();
+                let del_clause = if include_deleted { "" } else { " AND deleted = 0" };
+                match (domain, space_id) {
+                    (Some(d), Some(s)) => {
+                        let sql = format!(
+                            "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+                             FROM synced_domain_items WHERE domain = ?1 AND space_id = ?2{del_clause} ORDER BY updated_at DESC LIMIT 500"
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
+                        for r in stmt.query_map(params![d, s], row_to_synced_domain_item)? {
+                            out.push(r?);
+                        }
+                    }
+                    (Some(d), None) => {
+                        let sql = format!(
+                            "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+                             FROM synced_domain_items WHERE domain = ?1{del_clause} ORDER BY updated_at DESC LIMIT 500"
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
+                        for r in stmt.query_map(params![d], row_to_synced_domain_item)? {
+                            out.push(r?);
+                        }
+                    }
+                    (None, Some(s)) => {
+                        let sql = format!(
+                            "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+                             FROM synced_domain_items WHERE space_id = ?1{del_clause} ORDER BY updated_at DESC LIMIT 500"
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
+                        for r in stmt.query_map(params![s], row_to_synced_domain_item)? {
+                            out.push(r?);
+                        }
+                    }
+                    (None, None) => {
+                        let sql = format!(
+                            "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+                             FROM synced_domain_items WHERE 1=1{del_clause} ORDER BY updated_at DESC LIMIT 500"
+                        );
+                        let mut stmt = conn.prepare(&sql)?;
+                        for r in stmt.query_map([], row_to_synced_domain_item)? {
+                            out.push(r?);
+                        }
+                    }
+                }
+                Ok(out)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::PullSyncedDomainItemsAfter {
+            after_cursor,
+            domain,
+            space_id,
+            limit,
+            reply,
+        } => {
+            let clamped = limit.clamp(1, 500);
+            let res = (|| -> Result<Vec<SyncedDomainItemRow>, DbError> {
+                let mut out = Vec::new();
+                match (domain, space_id) {
+                    (Some(d), Some(s)) => {
+                        let mut stmt = conn.prepare(
+                            "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+                             FROM synced_domain_items WHERE sync_cursor > ?1 AND domain = ?2 AND space_id = ?3 ORDER BY sync_cursor ASC LIMIT ?4",
+                        )?;
+                        for r in stmt.query_map(params![after_cursor, d, s, clamped], row_to_synced_domain_item)? {
+                            out.push(r?);
+                        }
+                    }
+                    (Some(d), None) => {
+                        let mut stmt = conn.prepare(
+                            "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+                             FROM synced_domain_items WHERE sync_cursor > ?1 AND domain = ?2 ORDER BY sync_cursor ASC LIMIT ?3",
+                        )?;
+                        for r in stmt.query_map(params![after_cursor, d, clamped], row_to_synced_domain_item)? {
+                            out.push(r?);
+                        }
+                    }
+                    (None, Some(s)) => {
+                        let mut stmt = conn.prepare(
+                            "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+                             FROM synced_domain_items WHERE sync_cursor > ?1 AND space_id = ?2 ORDER BY sync_cursor ASC LIMIT ?3",
+                        )?;
+                        for r in stmt.query_map(params![after_cursor, s, clamped], row_to_synced_domain_item)? {
+                            out.push(r?);
+                        }
+                    }
+                    (None, None) => {
+                        let mut stmt = conn.prepare(
+                            "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+                             FROM synced_domain_items WHERE sync_cursor > ?1 ORDER BY sync_cursor ASC LIMIT ?2",
+                        )?;
+                        for r in stmt.query_map(params![after_cursor, clamped], row_to_synced_domain_item)? {
+                            out.push(r?);
+                        }
+                    }
+                }
+                Ok(out)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::ListChatSyncEventsForChat {
+            chat_id,
+            limit,
+            reply,
+        } => {
+            let clamped = limit.clamp(1, 200);
+            let res = (|| -> Result<Vec<ChatSyncEventRow>, DbError> {
+                let mut stmt = conn.prepare(
+                    "SELECT cursor, space_id, chat_id, message_id, client_msg_id, role, text, state, parent_id, model_id, provider_label, turn_id, created_at, updated_at, usage_json, steps, tool_events_json, paused_reason, can_continue
+                     FROM chat_sync_events WHERE chat_id = ?1 ORDER BY cursor DESC LIMIT ?2",
+                )?;
+                let mut rows = Vec::new();
+                for r in stmt.query_map(params![chat_id, clamped], |r| {
+                    Ok(ChatSyncEventRow {
+                        cursor: r.get(0)?,
+                        space_id: r.get(1)?,
+                        chat_id: r.get(2)?,
+                        message_id: r.get(3)?,
+                        client_msg_id: r.get(4)?,
+                        role: r.get(5)?,
+                        text: r.get(6)?,
+                        state: r.get(7)?,
+                        parent_id: r.get(8)?,
+                        model_id: r.get(9)?,
+                        provider_label: r.get(10)?,
+                        turn_id: r.get(11)?,
+                        created_at: r.get(12)?,
+                        updated_at: r.get(13)?,
+                        usage_json: r.get(14)?,
+                        steps: r.get(15)?,
+                        tool_events_json: r.get(16)?,
+                        paused_reason: r.get(17)?,
+                        can_continue: r.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0,
+                    })
+                })? {
+                    rows.push(r?);
+                }
+                rows.reverse();
+                Ok(rows)
+            })();
+            let _ = reply.send(res);
+        }
     }
+}
+
+fn row_to_synced_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncedThreadRow> {
+    Ok(SyncedThreadRow {
+        chat_id: r.get(0)?,
+        space_id: r.get(1)?,
+        title: r.get(2)?,
+        is_main: r.get::<_, i64>(3)? != 0,
+        kind: r.get(4)?,
+        parent_chat_id: r.get(5)?,
+        model_id: r.get(6)?,
+        provider: r.get(7)?,
+        effort: r.get(8)?,
+        system_prompt: r.get(9)?,
+        temperature: r.get(10)?,
+        archived: r.get::<_, i64>(11)? != 0,
+        pinned: r.get::<_, i64>(12)? != 0,
+        deleted: r.get::<_, i64>(13)? != 0,
+        updated_at: r.get(14)?,
+        sync_cursor: r.get(15)?,
+    })
+}
+
+fn get_synced_thread_internal(
+    conn: &Connection,
+    chat_id: &str,
+) -> Result<Option<SyncedThreadRow>, DbError> {
+    conn.query_row(
+        "SELECT chat_id, space_id, title, is_main, kind, parent_chat_id, model_id, provider, effort, system_prompt, temperature, archived, pinned, deleted, updated_at, sync_cursor
+         FROM synced_threads WHERE chat_id = ?1",
+        params![chat_id],
+        row_to_synced_thread,
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+fn row_to_synced_domain_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncedDomainItemRow> {
+    Ok(SyncedDomainItemRow {
+        domain: r.get(0)?,
+        item_id: r.get(1)?,
+        space_id: r.get(2)?,
+        payload_json: r.get(3)?,
+        deleted: r.get::<_, i64>(4)? != 0,
+        updated_at: r.get(5)?,
+        sync_cursor: r.get(6)?,
+        source: r.get(7)?,
+    })
+}
+
+fn get_synced_domain_item_internal(
+    conn: &Connection,
+    domain: &str,
+    item_id: &str,
+) -> Result<Option<SyncedDomainItemRow>, DbError> {
+    conn.query_row(
+        "SELECT domain, item_id, space_id, payload_json, deleted, updated_at, sync_cursor, source
+         FROM synced_domain_items WHERE domain = ?1 AND item_id = ?2",
+        params![domain, item_id],
+        row_to_synced_domain_item,
+    )
+    .optional()
+    .map_err(DbError::from)
 }
 
 fn insert_event_internal(

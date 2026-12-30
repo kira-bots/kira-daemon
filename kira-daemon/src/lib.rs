@@ -1,8 +1,10 @@
+pub mod autonomy;
 pub mod browser_hook;
 pub mod cli;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod domain_store;
 pub mod mcp_supervisor;
 pub mod ota;
 pub mod relay;

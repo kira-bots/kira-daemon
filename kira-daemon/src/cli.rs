@@ -117,6 +117,23 @@ pub enum Commands {
         bind: SocketAddr,
     },
 
+    /// Invokes a Kira domain, thread, calendar, MCP, or daemon tool over the authenticated loopback endpoint.
+    Tool {
+        /// Tool name (e.g. `kira_thread_spawn`, `note_create`, `reminder_create`, `calendar_create`, `daemon_host_status`).
+        name: String,
+        /// JSON object arguments for the tool.
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// Target space id (defaults to `default`).
+        #[arg(long, default_value = "default")]
+        space_id: String,
+        #[arg(long, env = "KIRA_DAEMON_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        /// Loopback endpoint URL (defaults to `https://127.0.0.1:8443/v1/local/tool`).
+        #[arg(long, env = "KIRA_DAEMON_LOCAL_URL")]
+        url: Option<String>,
+    },
+
     /// Runs built-in self-checks (equivalent to `--self-check`).
     SelfCheck,
 }
@@ -156,6 +173,47 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + 
     match cli.command {
         Some(Commands::SelfCheck) => run_self_check(),
         Some(Commands::Relay { bind }) => crate::relay::serve_relay(bind).await,
+        Some(Commands::Tool {
+            name,
+            args,
+            space_id,
+            data_dir,
+            url,
+        }) => {
+            let dir = data_dir.unwrap_or_else(DaemonConfig::default_data_dir);
+            let token = std::fs::read_to_string(dir.join("loopback.token"))
+                .map_err(|e| format!("failed to read loopback.token in {}: {e}", dir.display()))?
+                .trim()
+                .to_string();
+            let parsed_args: serde_json::Value = serde_json::from_str(&args)
+                .map_err(|e| format!("invalid --args JSON: {e}"))?;
+            let endpoint = url.unwrap_or_else(|| "https://127.0.0.1:8443/v1/local/tool".to_string());
+            let cert_pem = std::fs::read(dir.join("tls_cert.pem")).ok();
+            let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+            if let Some(pem) = cert_pem {
+                if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+            let client = builder.build()?;
+            let resp = client
+                .post(&endpoint)
+                .header("X-Kira-Loopback-Token", token)
+                .json(&json!({
+                    "tool": name,
+                    "spaceId": space_id,
+                    "args": parsed_args,
+                }))
+                .send()
+                .await?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            println!("{body}");
+            if !status.is_success() {
+                return Err(format!("local tool call failed with HTTP {status}").into());
+            }
+            Ok(())
+        }
         Some(Commands::Init {
             bootstrap_json,
             bind,

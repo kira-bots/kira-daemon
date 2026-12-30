@@ -28,6 +28,7 @@ use axum_server::tls_rustls::RustlsConfig;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -51,6 +52,27 @@ pub struct AppState {
     pub turn_runner: Arc<crate::turn_runner::TurnRunner>,
     pub debug_logs_lock: Arc<std::sync::Mutex<()>>,
     pub started_at_secs: i64,
+    pub loopback_token: String,
+}
+
+fn load_or_create_loopback_token(data_dir: &std::path::Path) -> String {
+    let path = data_dir.join("loopback.token");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32 {
+            return trimmed.to_string();
+        }
+    }
+    let token = random_hex(32);
+    let _ = std::fs::create_dir_all(data_dir);
+    if std::fs::write(&path, format!("{token}\n")).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    token
 }
 
 impl AppState {
@@ -82,6 +104,8 @@ impl AppState {
             browser_arc.clone(),
             config.data_dir.clone(),
         );
+        scheduler.attach_turn_runner(Arc::clone(&turn_runner));
+        let loopback_token = load_or_create_loopback_token(&config.data_dir);
         Arc::new(Self {
             config,
             identity: Arc::new(identity),
@@ -96,6 +120,7 @@ impl AppState {
             turn_runner,
             debug_logs_lock: Arc::new(std::sync::Mutex::new(())),
             started_at_secs: now_unix_secs(),
+            loopback_token,
         })
     }
 
@@ -253,6 +278,12 @@ pub struct ApprovalDecisionRequest {
     pub timestamp_secs: i64,
     #[serde(alias = "decision_signature_hex")]
     pub decision_signature_hex: String,
+    /// Optional quick escalation: `"once"` (default) | `"session"` | `"workspace_full"`.
+    #[serde(default)]
+    pub escalation: Option<String>,
+    /// When true, commit TX5 `dispatching` synchronously and run the approved effect in background (`<10ms` RTT).
+    #[serde(default, alias = "async", alias = "async_dispatch")]
+    pub async_dispatch: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,6 +330,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/vault/grants/{id}", delete(handle_revoke_vault_grant))
         .route("/v1/ota/update", post(handle_ota_update))
         .route("/v1/debug-logs", post(handle_debug_logs))
+        .route("/v1/triggers/{trigger_id}", post(handle_inbound_trigger))
+        .route("/v1/local/tool", post(handle_local_tool))
         .route("/v1/ws", get(handle_ws_upgrade))
         .with_state(state)
 }
@@ -700,8 +733,11 @@ async fn dispatch_rpc(
                 .len();
             let running_turns = state.turn_runner.active_turn_summaries().await;
             let workspace_root = default_workspace_root();
+            let autonomy_cfg = crate::autonomy::load_autonomy_config(&state.db).await;
             Ok(json!({
                 "host": info,
+                "version": DAEMON_VERSION,
+                "buildId": DAEMON_BUILD_ID,
                 "uptimeSecs": (now_unix_secs() - state.started_at_secs).max(0),
                 "serverTimeMs": now_unix_millis(),
                 "workspaceRoot": workspace_root.to_string_lossy(),
@@ -718,13 +754,197 @@ async fn dispatch_rpc(
                     "oneShotOnActionSupported": true,
                     "defaultRecurringScriptPolicy": "action_or_error"
                 },
-                "autonomy": {
-                    "browserAutonomyModes": ["full", "ask", "readonly"],
-                    "turnRunnerCanAutoApproveFull": true,
-                    "hitlAutoResume": true
-                },
+                "autonomy": autonomy_cfg.to_status_json(),
                 "browserCapabilities": state.browser_handler.capabilities(),
             }))
+        }
+        "host.snapshot" => {
+            let info = state.host_info();
+            let routines = state.db.list_routines(false).await.unwrap_or_default();
+            let scripts = load_daemon_scripts(&state.db).await.unwrap_or_default();
+            let pending_approvals = state
+                .db
+                .list_effects(Some("pending_approval".to_string()))
+                .await
+                .unwrap_or_default();
+            let running_turns = state.turn_runner.active_turn_summaries().await;
+            let autonomy_cfg = crate::autonomy::load_autonomy_config(&state.db).await;
+            let triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+            let trigger_summaries: Vec<Value> = triggers
+                .values()
+                .map(|t| {
+                    json!({
+                        "triggerId": t.trigger_id,
+                        "label": t.label,
+                        "routineId": t.routine_id,
+                        "authMode": t.auth_mode,
+                        "rateLimitPerMin": t.rate_limit_per_min,
+                        "enabled": t.enabled,
+                        "lastFiredAt": t.last_fired_at,
+                        "fireCount": t.fire_count,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "host": info,
+                "version": DAEMON_VERSION,
+                "buildId": DAEMON_BUILD_ID,
+                "uptimeSecs": (now_unix_secs() - state.started_at_secs).max(0),
+                "serverTimeMs": now_unix_millis(),
+                "autonomy": autonomy_cfg,
+                "autonomyStatus": autonomy_cfg.to_status_json(),
+                "routines": routines,
+                "scriptsCount": scripts.len(),
+                "pendingApprovals": pending_approvals,
+                "runningTurns": running_turns,
+                "triggers": trigger_summaries,
+            }))
+        }
+        "autonomy.get" => {
+            let cfg = crate::autonomy::load_autonomy_config(&state.db).await;
+            Ok(json!({
+                "config": cfg,
+                "status": cfg.to_status_json(),
+            }))
+        }
+        "autonomy.update" => {
+            let current = crate::autonomy::load_autonomy_config(&state.db).await;
+            let patched = crate::autonomy::apply_autonomy_patch(current, &params);
+            let saved = crate::autonomy::save_autonomy_config(&state.db, patched)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e))?;
+            let _ = state
+                .db
+                .append_event(
+                    "autonomy.updated",
+                    None,
+                    None,
+                    saved.to_status_json().to_string(),
+                )
+                .await;
+            Ok(json!({
+                "ok": true,
+                "config": saved,
+                "status": saved.to_status_json(),
+            }))
+        }
+        "triggers.list" => {
+            let triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+            let items: Vec<Value> = triggers
+                .values()
+                .map(|t| {
+                    json!({
+                        "triggerId": t.trigger_id,
+                        "label": t.label,
+                        "routineId": t.routine_id,
+                        "authMode": t.auth_mode,
+                        "rateLimitPerMin": t.rate_limit_per_min,
+                        "allowedSenders": t.allowed_senders,
+                        "enabled": t.enabled,
+                        "createdAt": t.created_at,
+                        "lastFiredAt": t.last_fired_at,
+                        "fireCount": t.fire_count,
+                    })
+                })
+                .collect();
+            Ok(json!({ "triggers": items, "count": items.len() }))
+        }
+        "triggers.upsert" => {
+            let trigger_id = params
+                .get("triggerId")
+                .or_else(|| params.get("trigger_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("trig_{}", random_hex(8)));
+            let routine_id = required_str_any(&params, &["routineId", "routine_id"])?.to_string();
+            let label = params
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(&trigger_id)
+                .to_string();
+            let auth_mode = params
+                .get("authMode")
+                .or_else(|| params.get("auth_mode"))
+                .and_then(Value::as_str)
+                .unwrap_or("both")
+                .to_string();
+            let rate_limit = params
+                .get("rateLimitPerMin")
+                .or_else(|| params.get("rate_limit_per_min"))
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 600) as u32;
+            let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let allowed_senders: Vec<String> = params
+                .get("allowedSenders")
+                .or_else(|| params.get("allowed_senders"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .unwrap_or_default();
+            let secret_plain = params
+                .get("secret")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| random_hex(24));
+            let grant_id = format!("trig_{}", random_hex(8));
+            let sealed = state
+                .vault
+                .seal_grant(&grant_id, "inbound_trigger", secret_plain.as_bytes())
+                .map_err(|e| (StatusCode::LOCKED, "vault_error", e.to_string()))?;
+            let _ = state
+                .db
+                .upsert_vault_grant(VaultGrantRow {
+                    grant_id: grant_id.clone(),
+                    scope: "inbound_trigger".to_string(),
+                    label: format!("trigger:{trigger_id}"),
+                    provider_or_server: trigger_id.clone(),
+                    nonce_hex: sealed.nonce_hex,
+                    ciphertext_b64: sealed.ciphertext_b64,
+                    expires_at: None,
+                    created_at: now_unix_millis(),
+                    revoked: false,
+                })
+                .await;
+            let secret_sha256 = hex::encode(sha2::Sha256::digest(secret_plain.as_bytes()));
+            let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+            let rec = crate::autonomy::InboundTriggerRecord {
+                trigger_id: trigger_id.clone(),
+                label,
+                routine_id,
+                auth_mode,
+                secret_sha256: Some(secret_sha256),
+                secret_grant_id: Some(grant_id),
+                rate_limit_per_min: rate_limit,
+                allowed_senders,
+                enabled,
+                created_at: now_unix_millis(),
+                last_fired_at: None,
+                fire_count: 0,
+            };
+            triggers.insert(trigger_id.clone(), rec);
+            crate::autonomy::save_inbound_triggers(&state.db, &triggers)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e))?;
+            Ok(json!({
+                "ok": true,
+                "triggerId": trigger_id,
+                "endpointPath": format!("/v1/triggers/{trigger_id}"),
+                "relayPath": format!("/v1/trigger/{}/{trigger_id}", state.identity.node_id),
+                "secret": secret_plain,
+            }))
+        }
+        "triggers.delete" => {
+            let trigger_id = required_str_any(&params, &["triggerId", "trigger_id", "id"])?.to_string();
+            let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+            let removed = triggers.remove(&trigger_id).is_some();
+            crate::autonomy::save_inbound_triggers(&state.db, &triggers)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e))?;
+            Ok(json!({ "ok": true, "deleted": removed, "triggerId": trigger_id }))
         }
         "turns.active" => {
             let running_turns = state.turn_runner.active_turn_summaries().await;
@@ -1241,10 +1461,28 @@ async fn dispatch_rpc(
                 .and_then(Value::as_str)
                 .unwrap_or("paired_rpc")
                 .to_string();
-            let settled = settle_effect_decision(state, &effect_id, approved, decision_by, "rpc_auth".into())
-                .await
-                .map_err(|(code, msg)| (code, "approval_error", msg))?;
-            Ok(json!({ "effect": settled }))
+            let escalation = params
+                .get("escalation")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let async_dispatch = params
+                .get("asyncDispatch")
+                .or_else(|| params.get("async_dispatch"))
+                .or_else(|| params.get("async"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let settled = settle_effect_decision_ext(
+                state,
+                &effect_id,
+                approved,
+                decision_by,
+                "rpc_auth".into(),
+                escalation.as_deref(),
+                async_dispatch,
+            )
+            .await
+            .map_err(|(code, msg)| (code, "approval_error", msg))?;
+            Ok(json!({ "effect": settled, "asyncDispatched": async_dispatch }))
         }
         // --- Zero-knowledge E2EE multi-device sync hub (opaque ciphertext batches) ---
         "sync.list_peers" => {
@@ -1405,7 +1643,138 @@ async fn dispatch_rpc(
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 .min(15_000);
-            state.turn_runner.poll_turn(turn_id, after_seq, wait_ms).await
+            let deltas_only = params
+                .get("deltasOnly")
+                .or_else(|| params.get("deltas_only"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            state
+                .turn_runner
+                .poll_turn_with_options(turn_id, after_seq, wait_ms, deltas_only)
+                .await
+        }
+        "turn.set_session_policy" => {
+            let turn_id = params.get("turnId").or_else(|| params.get("turn_id")).and_then(Value::as_str);
+            let chat_id = params.get("chatId").or_else(|| params.get("chat_id")).and_then(Value::as_str);
+            let effect_kind = params.get("effectKind").or_else(|| params.get("effect_kind")).and_then(Value::as_str);
+            let full_session = params
+                .get("fullSession")
+                .or_else(|| params.get("full_session"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            state
+                .turn_runner
+                .grant_session_allow(turn_id, chat_id, effect_kind, full_session)
+                .await;
+            Ok(json!({ "ok": true, "turnId": turn_id, "chatId": chat_id, "fullSession": full_session }))
+        }
+        "turn.set_default_llm_profile" => {
+            let profile: crate::autonomy::DefaultLlmProfile =
+                serde_json::from_value(params).map_err(|e| {
+                    (StatusCode::BAD_REQUEST, "invalid_request", format!("invalid default LLM profile: {e}"))
+                })?;
+            let saved = crate::autonomy::save_default_llm_profile(&state.db, profile)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e))?;
+            Ok(json!({ "ok": true, "profile": saved }))
+        }
+        "sync.threads_push" => {
+            let items = params
+                .get("threads")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| vec![params.clone()]);
+            let mut last_cursor = 0i64;
+            let mut count = 0usize;
+            for item in items {
+                let row: crate::db::SyncedThreadRow = serde_json::from_value(item).map_err(|e| {
+                    (StatusCode::BAD_REQUEST, "invalid_request", format!("invalid thread item: {e}"))
+                })?;
+                let saved = state
+                    .db
+                    .upsert_synced_thread(row)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+                if saved.sync_cursor > last_cursor {
+                    last_cursor = saved.sync_cursor;
+                }
+                count += 1;
+            }
+            Ok(json!({ "ok": true, "synced": count, "lastCursor": last_cursor }))
+        }
+        "sync.threads_pull" => {
+            let after_cursor = params
+                .get("afterCursor")
+                .or_else(|| params.get("after_cursor"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let space_id = params
+                .get("spaceId")
+                .or_else(|| params.get("space_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(200);
+            let threads = state
+                .db
+                .pull_synced_threads_after(after_cursor, space_id, limit)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            let next_cursor = threads.last().map(|t| t.sync_cursor).unwrap_or(after_cursor);
+            Ok(json!({ "threads": threads, "nextCursor": next_cursor }))
+        }
+        "sync.domains_push" => {
+            let items = params
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| vec![params.clone()]);
+            let mut last_cursor = 0i64;
+            let mut count = 0usize;
+            for item in items {
+                let row: crate::db::SyncedDomainItemRow = serde_json::from_value(item).map_err(|e| {
+                    (StatusCode::BAD_REQUEST, "invalid_request", format!("invalid domain item: {e}"))
+                })?;
+                let saved = state
+                    .db
+                    .upsert_synced_domain_item(row)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+                if saved.sync_cursor > last_cursor {
+                    last_cursor = saved.sync_cursor;
+                }
+                count += 1;
+            }
+            Ok(json!({ "ok": true, "synced": count, "lastCursor": last_cursor }))
+        }
+        "sync.domains_pull" => {
+            let after_cursor = params
+                .get("afterCursor")
+                .or_else(|| params.get("after_cursor"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let domain = params
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let space_id = params
+                .get("spaceId")
+                .or_else(|| params.get("space_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(200);
+            let items = state
+                .db
+                .pull_synced_domain_items_after(after_cursor, domain, space_id, limit)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+            let next_cursor = items.last().map(|i| i.sync_cursor).unwrap_or(after_cursor);
+            Ok(json!({ "items": items, "nextCursor": next_cursor }))
         }
         "turn.cancel" => {
             let turn_id = required_str(&params, "turn_id", "turnId")?;
@@ -2683,6 +3052,10 @@ pub(crate) async fn handle_routines_upsert(
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+    let agent_cfg = parse_routine_agent_config_opt(params);
+    if let Some(ref cfg) = agent_cfg {
+        let _ = db.upsert_routine_agent_config(routine_id.clone(), cfg.clone()).await;
+    }
     Ok(json!({
         "routineId": routine_id,
         "originChatId": origin_chat_id,
@@ -2691,6 +3064,7 @@ pub(crate) async fn handle_routines_upsert(
         "maxStoredRuns": max_stored_runs,
         "noopMarker": noop_marker,
         "oneShotOnAction": one_shot_on_action,
+        "agentConfig": agent_cfg,
         "deduplicated": false,
         "saved": true
     }))
@@ -2866,14 +3240,92 @@ pub(crate) async fn handle_routines_update(
     if let Some(keep) = max_stored_runs {
         let _ = db.prune_occurrences_for_routine(routine_id.clone(), keep).await;
     }
+    let agent_cfg = parse_routine_agent_config_opt(patch_obj);
+    if let Some(ref cfg) = agent_cfg {
+        let _ = db.upsert_routine_agent_config(routine_id.clone(), cfg.clone()).await;
+    }
     match updated {
-        Some(row) => Ok(json!({ "updated": true, "routine": row })),
+        Some(row) => Ok(json!({ "updated": true, "routine": row, "agentConfig": agent_cfg })),
         None => Err((
             StatusCode::NOT_FOUND,
             "not_found",
             format!("unknown routine '{routine_id}'"),
         )),
     }
+}
+
+fn parse_routine_agent_config_opt(params: &Value) -> Option<crate::db::RoutineAgentConfig> {
+    if let Some(obj) = params.get("agentConfig").or_else(|| params.get("agent_config")) {
+        if let Ok(cfg) = serde_json::from_value::<crate::db::RoutineAgentConfig>(obj.clone()) {
+            return Some(cfg);
+        }
+    }
+    let action_mode = params
+        .get("action_mode")
+        .or_else(|| params.get("actionMode"))
+        .and_then(Value::as_str)?;
+    let target_thread = params
+        .get("target_thread")
+        .or_else(|| params.get("targetThread"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let model = params
+        .get("model")
+        .or_else(|| params.get("agent_model"))
+        .or_else(|| params.get("agentModel"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let effort = params
+        .get("effort")
+        .or_else(|| params.get("agent_effort"))
+        .or_else(|| params.get("agentEffort"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let system_prompt = params
+        .get("system_prompt")
+        .or_else(|| params.get("systemPrompt"))
+        .or_else(|| params.get("agent_system_prompt"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let agent_autonomy_profile = params
+        .get("agent_autonomy_profile")
+        .or_else(|| params.get("agentAutonomyProfile"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let allowed_senders: Vec<String> = params
+        .get("allowed_senders")
+        .or_else(|| params.get("allowedSenders"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+        .unwrap_or_default();
+    let allowed_tools: Vec<String> = params
+        .get("allowed_tools")
+        .or_else(|| params.get("allowedTools"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+        .unwrap_or_default();
+    let max_turns_per_hour = params
+        .get("max_turns_per_hour")
+        .or_else(|| params.get("maxTurnsPerHour"))
+        .and_then(Value::as_i64)
+        .unwrap_or(20);
+    let max_thread_spawn_depth = params
+        .get("max_thread_spawn_depth")
+        .or_else(|| params.get("maxThreadSpawnDepth"))
+        .and_then(Value::as_i64)
+        .unwrap_or(2);
+    Some(crate::db::RoutineAgentConfig {
+        action_mode: action_mode.to_string(),
+        target_thread,
+        model,
+        effort,
+        system_prompt,
+        agent_autonomy_profile,
+        allowed_senders,
+        allowed_tools,
+        max_turns_per_hour,
+        max_thread_spawn_depth,
+    })
 }
 
 pub(crate) async fn handle_threads_inspect(
@@ -3156,6 +3608,7 @@ pub(crate) async fn handle_logs_read(
         }
     }
 
+    let fetched_total = entries.len();
     let mut kept = Vec::new();
     let mut used = 0usize;
     let mut truncated = false;
@@ -3177,13 +3630,18 @@ pub(crate) async fn handle_logs_read(
         kept.push(entry);
     }
 
+    let next_offset = offset + (kept.len() as i64);
+    let has_more = truncated || (fetched_total as i64 >= limit && kept.len() > 0);
     Ok(json!({
         "source": source,
         "redacted": true,
         "count": kept.len(),
         "offset": offset,
         "limit": limit,
+        "nextOffset": next_offset,
+        "hasMore": has_more,
         "truncated": truncated,
+        "truncationReason": if truncated { "byte_budget" } else { "none" },
         "entries": kept,
     }))
 }
@@ -3215,6 +3673,7 @@ pub(crate) async fn handle_diagnostics_export(
                 .unwrap_or(0);
             let tool_events: Vec<Value> =
                 serde_json::from_str(&t.tool_events_json).unwrap_or_default();
+            let usage_val = serde_json::from_str::<Value>(&t.usage_json).unwrap_or_else(|_| json!({}));
             records.push((
                 t.started_at,
                 json!({
@@ -3228,11 +3687,17 @@ pub(crate) async fn handle_diagnostics_export(
                     "status": t.status,
                     "err": t.error_text.as_deref().map(|m| json!({"msg": redact_forensic_text(m)})),
                     "attrs": {
+                        "turn_id": t.turn_id,
                         "model": t.model_id,
                         "dialect": t.dialect,
                         "steps": t.steps,
                         "paused_reason": t.paused_reason,
-                        "usage": serde_json::from_str::<Value>(&t.usage_json).unwrap_or_else(|_| json!({})),
+                        "can_continue": t.can_continue,
+                        "tokens_in": usage_val.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
+                        "tokens_cached": usage_val.get("cachedTokens").and_then(Value::as_u64).unwrap_or(0),
+                        "tokens_out": usage_val.get("outputTokens").and_then(Value::as_u64).unwrap_or(0),
+                        "tokens_reasoning": usage_val.get("reasoningTokens").and_then(Value::as_u64).unwrap_or(0),
+                        "usage": usage_val,
                         "tool_count": tool_events.len(),
                     }
                 }),
@@ -3507,7 +3972,39 @@ pub(crate) async fn run_saved_script_on_db(
                     }
                 }
             }
-            Ok(json!({
+            let error_message = if exit_code != 0 {
+                let err_trim = stderr.trim();
+                let out_trim = stdout.trim();
+                let detail = if !err_trim.is_empty() {
+                    redact_forensic_text(err_trim)
+                        .chars()
+                        .rev()
+                        .take(600)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>()
+                } else if !out_trim.is_empty() {
+                    redact_forensic_text(out_trim)
+                        .chars()
+                        .rev()
+                        .take(600)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>()
+                } else {
+                    String::new()
+                };
+                if detail.is_empty() {
+                    Some(format!("script '{}' exited with {}", script.script_id, exit_code))
+                } else {
+                    Some(format!("script '{}' exited with {}: {}", script.script_id, exit_code, detail))
+                }
+            } else {
+                None
+            };
+            let mut out = json!({
                 "status": if exit_code == 0 { "ok" } else { "error" },
                 "ok": exit_code == 0,
                 "scriptId": script.script_id,
@@ -3517,7 +4014,12 @@ pub(crate) async fn run_saved_script_on_db(
                 "durationMs": started.elapsed().as_millis() as u64,
                 "stdout": stdout.chars().take(16_384).collect::<String>(),
                 "stderr": stderr.chars().take(8_192).collect::<String>(),
-            }))
+            });
+            if let Some(msg) = error_message {
+                out["errorMessage"] = json!(msg);
+                out["error"] = json!(msg);
+            }
+            Ok(out)
         }
         Ok(BoundedExecOutput::TimedOut) => Ok(json!({
             "status": "error",
@@ -3882,26 +4384,34 @@ async fn handle_approval_decision(
         );
     }
 
-    match settle_effect_decision(
+    match settle_effect_decision_ext(
         &state,
         &effect_id,
         approved,
         device.device_id.clone(),
         decision_req.decision_signature_hex.clone(),
+        decision_req.escalation.as_deref(),
+        decision_req.async_dispatch,
     )
     .await
     {
-        Ok(settled) => Json(json!({ "effect": settled })).into_response(),
+        Ok(settled) => Json(json!({
+            "effect": settled,
+            "asyncDispatched": decision_req.async_dispatch && approved,
+        }))
+        .into_response(),
         Err((code, msg)) => api_error(code, &msg),
     }
 }
 
-async fn settle_effect_decision(
-    state: &AppState,
+async fn settle_effect_decision_ext(
+    state: &Arc<AppState>,
     effect_id: &str,
     approved: bool,
     decision_by: String,
     decision_sig_hex: String,
+    escalation: Option<&str>,
+    async_dispatch: bool,
 ) -> Result<crate::db::DaemonEffectRow, (StatusCode, String)> {
     let decided = state
         .db
@@ -3914,14 +4424,40 @@ async fn settle_effect_decision(
         .await
         .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
 
+    let eff_payload: Value = serde_json::from_str(&decided.payload_json).unwrap_or(Value::Null);
+    let eff_chat_id = eff_payload
+        .get("chatId")
+        .or_else(|| eff_payload.get("chat_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let eff_space_id = eff_payload
+        .get("spaceId")
+        .or_else(|| eff_payload.get("space_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let eff_turn_id = eff_payload
+        .get("turnId")
+        .or_else(|| eff_payload.get("turn_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| decided.occurrence_id.clone());
+
     if !approved {
         let _ = state
             .db
             .append_event(
                 "effect.denied",
                 Some(effect_id.to_string()),
-                None,
-                json!({ "effectId": effect_id, "by": decision_by }).to_string(),
+                eff_chat_id.clone(),
+                json!({
+                    "effectId": effect_id,
+                    "by": decision_by,
+                    "chatId": eff_chat_id,
+                    "spaceId": eff_space_id,
+                    "turnId": eff_turn_id,
+                    "approval_source": "user_manual",
+                })
+                .to_string(),
             )
             .await;
         let denied_json = json!({
@@ -3938,15 +4474,68 @@ async fn settle_effect_decision(
         return Ok(decided);
     }
 
+    // Apply 1-tap quick escalation IMMEDIATELY before dispatching so subsequent tool calls never re-prompt!
+    let approval_source = match escalation.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("session") | Some("session_allow") => {
+            state
+                .turn_runner
+                .grant_session_allow(
+                    eff_turn_id.as_deref(),
+                    eff_chat_id.as_deref(),
+                    Some(decided.kind.as_str()),
+                    true,
+                )
+                .await;
+            "session_allow"
+        }
+        Some("workspace_full") | Some("full") | Some("full_autonomy") => {
+            state
+                .turn_runner
+                .grant_session_allow(
+                    eff_turn_id.as_deref(),
+                    eff_chat_id.as_deref(),
+                    Some(decided.kind.as_str()),
+                    true,
+                )
+                .await;
+            let cur = crate::autonomy::load_autonomy_config(&state.db).await;
+            let updated = crate::autonomy::apply_autonomy_patch(cur, &json!({ "fullAutonomy": true }));
+            let _ = crate::autonomy::save_autonomy_config(&state.db, updated).await;
+            "policy_full_autonomy"
+        }
+        _ => "user_manual",
+    };
+
     // TX5 durability barrier: commit `approved -> dispatching` under PRAGMA synchronous=FULL
-    // BEFORE invoking the external MCP tool or browser commit.
+    // BEFORE invoking the external MCP tool, shell exec, or browser commit.
     let dispatching = state
         .db
         .begin_effect_dispatch_tx5(effect_id.to_string())
         .await
         .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
 
-    let (final_status, result_json, last_error) = execute_approved_effect(state, &dispatching).await;
+    if async_dispatch {
+        let state_bg = Arc::clone(state);
+        let disp_bg = dispatching.clone();
+        let src_bg = approval_source.to_string();
+        tokio::spawn(async move {
+            let _ = finish_approved_effect_dispatch(&state_bg, &disp_bg, &src_bg).await;
+        });
+        return Ok(dispatching);
+    }
+
+    finish_approved_effect_dispatch(state, &dispatching, approval_source).await
+}
+
+async fn finish_approved_effect_dispatch(
+    state: &AppState,
+    dispatching: &crate::db::DaemonEffectRow,
+    approval_source: &str,
+) -> Result<crate::db::DaemonEffectRow, (StatusCode, String)> {
+    let effect_id = dispatching.effect_id.as_str();
+    let started_ms = now_unix_millis();
+    let (final_status, result_json, last_error) = execute_approved_effect(state, dispatching).await;
+    let duration_ms = (now_unix_millis() - started_ms).max(0);
     let settled = state
         .db
         .complete_effect(
@@ -3958,6 +4547,24 @@ async fn settle_effect_decision(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let payload_val: Value = serde_json::from_str(&settled.payload_json).unwrap_or(Value::Null);
+    let eff_chat_id = payload_val
+        .get("chatId")
+        .or_else(|| payload_val.get("chat_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let eff_space_id = payload_val
+        .get("spaceId")
+        .or_else(|| payload_val.get("space_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let eff_turn_id = payload_val
+        .get("turnId")
+        .or_else(|| payload_val.get("turn_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| settled.occurrence_id.clone());
+
     let ev_kind = if settled.status == "succeeded" {
         "effect.completed".to_string()
     } else {
@@ -3968,11 +4575,18 @@ async fn settle_effect_decision(
         .append_event(
             ev_kind,
             Some(effect_id.to_string()),
-            None,
+            eff_chat_id.clone(),
             json!({
                 "effectId": settled.effect_id,
+                "kind": settled.kind,
+                "target": redact_forensic_text(&settled.target).chars().take(4_096).collect::<String>(),
                 "status": settled.status,
                 "error": settled.last_error,
+                "chatId": eff_chat_id,
+                "spaceId": eff_space_id,
+                "turnId": eff_turn_id,
+                "durationMs": duration_ms,
+                "approval_source": approval_source,
             })
             .to_string(),
         )
@@ -3998,8 +4612,6 @@ async fn settle_effect_decision(
     // 2. Auto-resume any paused routine occurrence waiting on this effect_id!
     if !turn_resumed {
         if let Some(ref occ_id) = settled.occurrence_id {
-            let payload_val: Value =
-                serde_json::from_str(&settled.payload_json).unwrap_or(Value::Null);
             let step_idx = payload_val
                 .get("step_index")
                 .or_else(|| payload_val.get("stepIndex"))
@@ -4038,10 +4650,13 @@ async fn settle_effect_decision(
         }
     }
 
-    if matches!(
-        settled.status.as_str(),
-        "succeeded" | "completed" | "failed" | "outcome_unknown"
-    ) {
+    // Section 1.1: Suppress foreground OS push banners for approved effects when the user is actively viewing Kira!
+    if !state.scheduler.has_recent_foreground_device(4_500)
+        && matches!(
+            settled.status.as_str(),
+            "succeeded" | "completed" | "failed" | "outcome_unknown"
+        )
+    {
         let is_failed = matches!(settled.status.as_str(), "failed" | "outcome_unknown");
         let _ = state
             .scheduler
@@ -4059,11 +4674,14 @@ async fn settle_effect_decision(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| format!("Approved action {} finished.", settled.target)),
                 category: "KIRA_GENERAL".to_string(),
-                thread_id: settled.occurrence_id.clone(),
-                space_id: None,
-                chat_id: None,
+                thread_id: eff_chat_id.clone().or_else(|| settled.occurrence_id.clone()),
+                space_id: eff_space_id,
+                chat_id: eff_chat_id.clone(),
                 effect_id: Some(settled.effect_id.clone()),
-                deep_link: "kira://inbox".to_string(),
+                deep_link: eff_chat_id
+                    .as_deref()
+                    .map(|c| format!("kira://chat/{c}"))
+                    .unwrap_or_else(|| "kira://inbox".to_string()),
                 force_immediate: false,
                 priority: None,
             })
@@ -4282,6 +4900,71 @@ async fn execute_approved_effect(
             },
             Err(e) => ("failed", None, Some(e.to_string())),
         }
+    } else if effect.kind == "webhook.call" {
+        let params = payload.get("params").cloned().unwrap_or(payload);
+        let autonomy_cfg = crate::autonomy::load_autonomy_config(&state.db).await;
+        let connector_id = params
+            .get("connector_id")
+            .or_else(|| params.get("connectorId"))
+            .and_then(Value::as_str);
+        let raw_url = params.get("url").and_then(Value::as_str);
+        let method = params.get("method").and_then(Value::as_str).unwrap_or("POST");
+        let text_msg = params
+            .get("text")
+            .or_else(|| params.get("message"))
+            .and_then(Value::as_str);
+        let body = params.get("body");
+        let mut hdrs = HashMap::new();
+        if let Some(obj) = params.get("headers").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    hdrs.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let secret_plain = if let Some(cid) = connector_id {
+            if let Some(conn) = autonomy_cfg
+                .connectors
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(cid))
+            {
+                if let Some(ref gid) = conn.secret_grant_id {
+                    state
+                        .db
+                        .get_vault_grant(gid.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|g| state.vault.unseal_utf8(&g.sealed()).ok())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let http = reqwest::Client::new();
+        match crate::autonomy::execute_webhook_call(
+            &http,
+            &autonomy_cfg,
+            connector_id,
+            raw_url,
+            method,
+            &hdrs,
+            body,
+            text_msg,
+            secret_plain.as_deref(),
+        )
+        .await
+        {
+            Ok(v) if v.get("ok").and_then(Value::as_bool).unwrap_or(true) => {
+                ("succeeded", Some(v.to_string()), None)
+            }
+            Ok(v) => ("failed", Some(v.to_string()), Some("webhook_non_2xx".into())),
+            Err(e) => ("failed", None, Some(e)),
+        }
     } else if effect.kind == "daemon.routine_run" {
         let params = payload.get("params").cloned().unwrap_or(payload);
         let routine_id = params
@@ -4339,6 +5022,203 @@ async fn execute_approved_effect(
             Some(format!("no_executor for effect kind '{}'", effect.kind)),
         )
     }
+}
+
+async fn handle_inbound_trigger(
+    State(state): State<Arc<AppState>>,
+    Path(trigger_id): Path<String>,
+    req: Request<Body>,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let bytes = match to_bytes(body, 512 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return api_error(StatusCode::PAYLOAD_TOO_LARGE, &e.to_string()),
+    };
+    let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+    let Some(trigger) = triggers.get(&trigger_id).cloned() else {
+        return api_error(StatusCode::NOT_FOUND, "unknown trigger_id");
+    };
+    if !trigger.enabled {
+        return api_error(StatusCode::FORBIDDEN, "trigger is disabled");
+    }
+    if !crate::autonomy::check_trigger_rate_limit(&trigger_id, trigger.rate_limit_per_min) {
+        return api_error(StatusCode::TOO_MANY_REQUESTS, "trigger rate limit exceeded");
+    }
+    let secret_plain = if let Some(ref gid) = trigger.secret_grant_id {
+        state
+            .db
+            .get_vault_grant(gid.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|g| state.vault.unseal_utf8(&g.sealed()).ok())
+    } else {
+        None
+    };
+    let auth_hdr = parts
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    let sig_hdr = parts
+        .headers
+        .get("x-kira-signature")
+        .or_else(|| parts.headers.get("x-hub-signature-256"))
+        .and_then(|v| v.to_str().ok());
+    if !crate::autonomy::verify_trigger_auth(
+        &trigger.auth_mode,
+        secret_plain.as_deref(),
+        trigger.secret_sha256.as_deref(),
+        auth_hdr,
+        sig_hdr,
+        &bytes,
+    ) {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid trigger authentication");
+    }
+
+    let payload_str = String::from_utf8_lossy(&bytes).to_string();
+    if let Err(reason) = crate::autonomy::check_allowed_senders(&trigger.allowed_senders, &payload_str) {
+        return api_error(StatusCode::FORBIDDEN, &reason);
+    }
+
+    let routines = state.db.list_routines(false).await.unwrap_or_default();
+    let Some(rt) = routines.into_iter().find(|r| r.routine_id == trigger.routine_id) else {
+        return api_error(StatusCode::NOT_FOUND, "linked routine not found");
+    };
+
+    let now = now_unix_millis();
+    if let Some(entry) = triggers.get_mut(&trigger_id) {
+        entry.last_fired_at = Some(now);
+        entry.fire_count = entry.fire_count.saturating_add(1);
+        let _ = crate::autonomy::save_inbound_triggers(&state.db, &triggers).await;
+    }
+
+    let occ_id = format!("occ_trig_{:x}_{}", now, random_hex(4));
+    let _ = state
+        .db
+        .ensure_occurrence(ScheduledOccurrenceRow {
+            occurrence_id: occ_id.clone(),
+            routine_id: rt.routine_id.clone(),
+            scheduled_for_ms: now,
+            status: "pending".to_string(),
+            started_at: None,
+            finished_at: None,
+            last_error: None,
+            summary: None,
+            raw_output: None,
+        })
+        .await;
+    let _ = state
+        .db
+        .append_event(
+            "trigger.fired",
+            Some(occ_id.clone()),
+            rt.origin_chat_id.clone(),
+            json!({
+                "triggerId": trigger_id,
+                "routineId": rt.routine_id,
+                "occurrenceId": occ_id,
+                "firedAt": now,
+            })
+            .to_string(),
+        )
+        .await;
+
+    let sched = Arc::clone(&state.scheduler);
+    let occ_bg = occ_id.clone();
+    tokio::spawn(async move {
+        let _ = sched
+            .execute_occurrence_with_trigger_payload(&rt, &occ_bg, Some(&payload_str))
+            .await;
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "accepted": true,
+            "triggerId": trigger_id,
+            "routineId": trigger.routine_id,
+            "occurrenceId": occ_id,
+        })),
+    )
+        .into_response()
+}
+
+/// Authenticated loopback-only tool invocation endpoint for local `oblien` scripts and `kira-daemon tool`.
+async fn handle_local_tool(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let supplied = parts
+        .headers
+        .get("x-kira-loopback-token")
+        .or_else(|| parts.headers.get("authorization"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().strip_prefix("Bearer ").unwrap_or(s.trim()))
+        .unwrap_or("");
+    if supplied.is_empty()
+        || !crate::autonomy::constant_time_eq(supplied.as_bytes(), state.loopback_token.as_bytes())
+    {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid loopback token");
+    }
+    let bytes = match to_bytes(body, 512 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return api_error(StatusCode::PAYLOAD_TOO_LARGE, &e.to_string()),
+    };
+    let req_val: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}")),
+    };
+    let tool = req_val
+        .get("tool")
+        .or_else(|| req_val.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if tool.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "missing 'tool' name");
+    }
+    let space_id = req_val
+        .get("spaceId")
+        .or_else(|| req_val.get("space_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let args = req_val
+        .get("args")
+        .or_else(|| req_val.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    if crate::domain_store::is_domain_or_thread_tool(tool) {
+        return match crate::domain_store::execute_domain_tool(&state.db, space_id, None, tool, &args).await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => api_error(StatusCode::BAD_REQUEST, &e),
+        };
+    }
+    if tool == "daemon_host_status" {
+        let autonomy = crate::autonomy::load_autonomy_config(&state.db).await;
+        return Json(json!({
+            "ok": true,
+            "host": state.host_info(),
+            "uptimeSecs": (now_unix_secs() - state.started_at_secs).max(0),
+            "autonomy": autonomy.to_status_json(),
+        }))
+        .into_response();
+    }
+    if tool == "daemon_mcp_list" {
+        let servers = state.db.list_mcp_servers().await.unwrap_or_default();
+        return Json(json!({ "ok": true, "servers": servers })).into_response();
+    }
+    if let Some(rest) = tool.strip_prefix("mcp__") {
+        if let Some((server_id, remote_tool)) = rest.split_once("__") {
+            return match state.mcp.call_tool(server_id, remote_tool, args, None).await {
+                Ok(v) => Json(json!({ "ok": !v.is_error, "text": v.text, "structured": v.structured })).into_response(),
+                Err(e) => api_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+            };
+        }
+    }
+    api_error(StatusCode::BAD_REQUEST, &format!("unsupported local tool '{tool}'"))
 }
 
 async fn handle_list_vault_grants(

@@ -423,7 +423,7 @@ impl McpSupervisor {
                 self.send_stdio_rpc(server, method, params, ensure_initialized)
                     .await
             }
-            "http" => self.send_http_rpc(server, method, params).await,
+            "http" | "sse" | "streamable_http" => self.send_http_rpc(server, method, params).await,
             other => Err(McpSupervisorError::InvalidConfig(format!(
                 "unsupported MCP transport '{other}'"
             ))),
@@ -462,7 +462,7 @@ impl McpSupervisor {
         };
         let mut req = client
             .post(parsed_url)
-            .header("Accept", "application/json")
+            .header("Accept", "application/json, text/event-stream")
             .json(&body);
         if let Some(bearer) = vaulted.get("AUTHORIZATION").or_else(|| vaulted.get("BEARER_TOKEN")) {
             let hdr = if bearer.to_ascii_lowercase().starts_with("bearer ") {
@@ -498,8 +498,34 @@ impl McpSupervisor {
                 "remote MCP HTTP {status}"
             )));
         }
-        let parsed: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| McpSupervisorError::Protocol(format!("invalid JSON-RPC response: {e}")))?;
+        let parsed: Value = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                // Support Streamable HTTP / SSE responses (`event: message\ndata: {...}\n\n`)
+                // used by T3 Code and modern remote MCP servers.
+                let text = String::from_utf8_lossy(&bytes);
+                let mut last_json: Option<Value> = None;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if let Some(data) = trimmed.strip_prefix("data:") {
+                        let candidate = data.trim();
+                        if candidate.is_empty() || candidate == "[DONE]" {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+                            if v.get("result").is_some() || v.get("error").is_some() {
+                                last_json = Some(v);
+                            }
+                        }
+                    }
+                }
+                last_json.ok_or_else(|| {
+                    McpSupervisorError::Protocol(
+                        "invalid JSON-RPC or SSE response from remote MCP server".to_string(),
+                    )
+                })?
+            }
+        };
         extract_jsonrpc_result(parsed)
     }
 

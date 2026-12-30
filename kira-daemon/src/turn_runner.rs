@@ -6,13 +6,13 @@
 //! closed-app `kira-push-v1` notification and persist cursor-based delta sync rows cleanly.
 
 use crate::browser_hook::DaemonBrowserHandler;
-use crate::crypto::{now_unix_millis, DaemonVault};
+use crate::crypto::{now_unix_millis, now_unix_secs, DaemonVault};
 use crate::db::{ChatSyncEventRow, DaemonDb, DaemonTurnRow};
 use crate::mcp_supervisor::McpSupervisor;
 use crate::scheduler::{DaemonPushEvent, RoutineScheduler};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -158,9 +158,31 @@ pub struct TurnStartRequest {
     /// Browser autonomy policy: `"full"` | `"ask"` (default) | `"readonly"`.
     #[serde(default = "default_browser_autonomy")]
     pub browser_autonomy: String,
-    /// Optional structured approval policy (`{ browser?: "full"|"ask"|"readonly", ... }`).
+    /// Optional structured approval policy (`{ browser?: "full"|"ask"|"readonly", exec?: ..., scriptRun?: ..., scriptPatch?: ..., webhook?: ... }`).
     #[serde(default)]
     pub approval_policy: Option<Value>,
+    /// Optional client-side creation timestamp (ms) kept separate from authoritative daemon `startedAt`.
+    #[serde(default)]
+    pub client_created_at_ms: Option<i64>,
+    /// True when launched 24/7 headlessly by a routine or inbound webhook trigger with no phone attached.
+    #[serde(default)]
+    pub headless: bool,
+    /// Current recursive thread-spawn depth (0 for top-level turns).
+    #[serde(default)]
+    pub spawn_depth: u32,
+    /// Maximum allowed recursive thread-spawn depth for guardrails.
+    #[serde(default = "default_max_spawn_depth")]
+    pub max_thread_spawn_depth: u32,
+    /// Optional per-routine tool allowlist (empty = all declared `tools` allowed).
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// Optional routine id when launched from a daemon routine / trigger.
+    #[serde(default)]
+    pub routine_id: Option<String>,
+}
+
+fn default_max_spawn_depth() -> u32 {
+    2
 }
 
 fn default_browser_autonomy() -> String {
@@ -168,13 +190,21 @@ fn default_browser_autonomy() -> String {
 }
 
 impl TurnStartRequest {
+    fn policy_str(&self, keys: &[&str]) -> Option<&str> {
+        let p = self.approval_policy.as_ref()?;
+        for k in keys {
+            if let Some(s) = p.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
     pub fn effective_browser_autonomy(&self) -> &'static str {
-        let from_policy = self
-            .approval_policy
-            .as_ref()
-            .and_then(|p| p.get("browser"))
-            .and_then(Value::as_str);
-        let raw = from_policy.unwrap_or(self.browser_autonomy.as_str()).trim();
+        let raw = self
+            .policy_str(&["browser", "browserCommitPolicy", "browser_commit_policy"])
+            .unwrap_or(self.browser_autonomy.as_str())
+            .trim();
         if raw.eq_ignore_ascii_case("full") {
             "full"
         } else if raw.eq_ignore_ascii_case("readonly") || raw.eq_ignore_ascii_case("read_only") {
@@ -185,17 +215,44 @@ impl TurnStartRequest {
     }
 
     pub fn effective_exec_policy(&self) -> &'static str {
-        let from_policy = self
-            .approval_policy
-            .as_ref()
-            .and_then(|p| p.get("exec").or_else(|| p.get("workspace_exec")))
-            .and_then(Value::as_str)
-            .map(str::trim);
-        match from_policy {
-            Some(v) if v.eq_ignore_ascii_case("full") || v.eq_ignore_ascii_case("auto") => "auto",
+        match self.policy_str(&["exec", "execPolicy", "exec_policy", "workspace_exec"]) {
+            Some(v) if v.eq_ignore_ascii_case("full") || v.eq_ignore_ascii_case("auto") => "full",
             Some(v) if v.eq_ignore_ascii_case("readonly") || v.eq_ignore_ascii_case("read_only") => "readonly",
             _ => "ask",
         }
+    }
+
+    pub fn effective_script_run_policy(&self) -> &'static str {
+        match self.policy_str(&["scriptRun", "scriptRunPolicy", "script_run_policy", "script_run"]) {
+            Some(v) if v.eq_ignore_ascii_case("full") || v.eq_ignore_ascii_case("auto") => "full",
+            Some(v) if v.eq_ignore_ascii_case("readonly") || v.eq_ignore_ascii_case("read_only") => "readonly",
+            _ => "ask",
+        }
+    }
+
+    pub fn effective_script_patch_policy(&self) -> &'static str {
+        match self.policy_str(&["scriptPatch", "scriptPatchPolicy", "script_patch_policy", "script_patch"]) {
+            Some(v) if v.eq_ignore_ascii_case("full") || v.eq_ignore_ascii_case("auto") => "full",
+            Some(v) if v.eq_ignore_ascii_case("readonly") || v.eq_ignore_ascii_case("read_only") => "readonly",
+            _ => "ask",
+        }
+    }
+
+    pub fn effective_webhook_policy(&self) -> &'static str {
+        match self.policy_str(&["webhook", "webhookPolicy", "webhook_policy"]) {
+            Some(v) if v.eq_ignore_ascii_case("full") || v.eq_ignore_ascii_case("auto") => "full",
+            Some(v) if v.eq_ignore_ascii_case("readonly") || v.eq_ignore_ascii_case("read_only") => "readonly",
+            _ => "ask",
+        }
+    }
+
+    pub fn is_routine_autonomy(&self) -> bool {
+        self.headless
+            || self
+                .approval_policy
+                .as_ref()
+                .and_then(|p| p.get("routineAutonomy").and_then(Value::as_bool))
+                .unwrap_or(false)
     }
 }
 
@@ -334,6 +391,8 @@ struct LiveTurnState {
     active_pollers: Arc<AtomicUsize>,
     tainted: bool,
     taint_sources: Vec<String>,
+    session_allowed_kinds: HashSet<String>,
+    session_full_autonomy: bool,
     bridge_timed_out: bool,
     next_delta_seq: u64,
     deltas: Vec<TurnDeltaItem>,
@@ -363,8 +422,10 @@ pub struct TurnRunner {
     scheduler: Arc<RoutineScheduler>,
     browser: Arc<dyn DaemonBrowserHandler>,
     data_dir: std::path::PathBuf,
+    started_at_secs: i64,
     http: reqwest::Client,
     turns: Arc<RwLock<HashMap<String, Arc<Mutex<LiveTurnState>>>>>,
+    session_chat_policies: Arc<RwLock<HashMap<String, (bool, HashSet<String>)>>>,
     browser_idempotency: Arc<Mutex<HashMap<String, (i64, Value)>>>,
 }
 
@@ -401,10 +462,181 @@ impl TurnRunner {
             scheduler,
             browser,
             data_dir,
+            started_at_secs: now_unix_secs(),
             http,
             turns: Arc::new(RwLock::new(HashMap::new())),
+            session_chat_policies: Arc::new(RwLock::new(HashMap::new())),
             browser_idempotency: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Grants session-scoped auto-approval for a turn or chat (used by the 1-tap
+    /// "Always allow for this session/chat" quick-escalation button on approval cards).
+    pub async fn grant_session_allow(
+        &self,
+        turn_id: Option<&str>,
+        chat_id: Option<&str>,
+        effect_kind: Option<&str>,
+        full_session: bool,
+    ) {
+        if let Some(cid) = chat_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut map = self.session_chat_policies.write().await;
+            let entry = map.entry(cid.to_string()).or_insert_with(|| (false, HashSet::new()));
+            if full_session {
+                entry.0 = true;
+            }
+            if let Some(k) = effect_kind.map(str::trim).filter(|s| !s.is_empty()) {
+                entry.1.insert(k.to_string());
+            }
+        }
+        let snapshot: Vec<(String, Arc<Mutex<LiveTurnState>>)> = {
+            let map = self.turns.read().await;
+            map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        for (tid, arc) in snapshot {
+            let mut st = arc.lock().await;
+            let matches_turn = turn_id.map(|w| w == tid).unwrap_or(false);
+            let matches_chat = chat_id.map(|w| w == st.chat_id).unwrap_or(false);
+            if matches_turn || matches_chat {
+                if full_session {
+                    st.session_full_autonomy = true;
+                }
+                if let Some(k) = effect_kind.map(str::trim).filter(|s| !s.is_empty()) {
+                    st.session_allowed_kinds.insert(k.to_string());
+                }
+            }
+        }
+    }
+
+    /// Resolves whether a risky action should auto-execute (`"allow"`), prompt HITL (`"ask"`),
+    /// or be denied (`"deny"`), returning `(decision, approval_source)`.
+    async fn resolve_action_policy(
+        &self,
+        req: &TurnStartRequest,
+        live: &Arc<Mutex<LiveTurnState>>,
+        policy_slot: &str,
+        effect_kind: &str,
+        is_tainted: bool,
+    ) -> (&'static str, &'static str) {
+        // 1. Live turn / chat session-scoped allowlist ("Always allow for this session/chat").
+        let (sess_full, sess_kind) = {
+            let st = live.lock().await;
+            (st.session_full_autonomy, st.session_allowed_kinds.contains(effect_kind))
+        };
+        if sess_full || sess_kind {
+            return ("allow", "session_allow");
+        }
+        {
+            let map = self.session_chat_policies.read().await;
+            if let Some((chat_full, chat_kinds)) = map.get(&req.chat_id) {
+                if *chat_full || chat_kinds.contains(effect_kind) {
+                    return ("allow", "session_allow");
+                }
+            }
+        }
+
+        // 2. Persisted daemon autonomy config (1-tap "Full Autonomous Mode" or per-category policy).
+        let persisted = crate::autonomy::load_autonomy_config(&self.db).await;
+        if persisted.full_autonomy {
+            return ("allow", "policy_full_autonomy");
+        }
+
+        let explicit_from_req = req.approval_policy.as_ref().is_some();
+        let effective = match policy_slot {
+            "exec" => {
+                if explicit_from_req && req.policy_str(&["exec", "execPolicy", "exec_policy", "workspace_exec"]).is_some() {
+                    req.effective_exec_policy()
+                } else {
+                    persisted.exec_policy.as_str()
+                }
+            }
+            "script_run" => {
+                if explicit_from_req && req.policy_str(&["scriptRun", "scriptRunPolicy", "script_run_policy", "script_run"]).is_some() {
+                    req.effective_script_run_policy()
+                } else {
+                    persisted.script_run_policy.as_str()
+                }
+            }
+            "script_patch" => {
+                if explicit_from_req && req.policy_str(&["scriptPatch", "scriptPatchPolicy", "script_patch_policy", "script_patch"]).is_some() {
+                    req.effective_script_patch_policy()
+                } else {
+                    persisted.script_patch_policy.as_str()
+                }
+            }
+            "browser" => {
+                if explicit_from_req
+                    || !req.browser_autonomy.eq_ignore_ascii_case("ask")
+                {
+                    req.effective_browser_autonomy()
+                } else {
+                    persisted.browser_commit_policy.as_str()
+                }
+            }
+            "webhook" => {
+                if explicit_from_req && req.policy_str(&["webhook", "webhookPolicy", "webhook_policy"]).is_some() {
+                    req.effective_webhook_policy()
+                } else {
+                    persisted.webhook_policy.as_str()
+                }
+            }
+            _ => "ask",
+        };
+
+        if effective == "readonly" {
+            return ("deny", "policy_readonly");
+        }
+        if effective == "full" {
+            let source = if req.is_routine_autonomy() {
+                "routine_autonomy"
+            } else {
+                "policy_full_autonomy"
+            };
+            return ("allow", source);
+        }
+        if req.is_routine_autonomy() && persisted.routine_agent_policy == "full" {
+            return ("allow", "routine_autonomy");
+        }
+        // When untainted, non-exec/non-browser actions (e.g. script_patch/script_run/routine_update)
+        // follow existing untainted auto-execution behavior; when tainted or exec/browser in `ask` mode, prompt HITL.
+        if !is_tainted && !matches!(policy_slot, "exec" | "browser" | "webhook") {
+            return ("allow", "policy_full_autonomy");
+        }
+        ("ask", "user_manual")
+    }
+
+    async fn record_auto_effect_completed(
+        &self,
+        req: &TurnStartRequest,
+        kind: &str,
+        target: &str,
+        ok: bool,
+        duration_ms: i64,
+        approval_source: &str,
+        error: Option<String>,
+    ) {
+        let effect_id = format!("eff_auto_{:x}_{}", now_unix_millis(), crate::crypto::random_hex(3));
+        let _ = self
+            .db
+            .append_event(
+                "effect.completed".to_string(),
+                Some(effect_id.clone()),
+                Some(req.chat_id.clone()),
+                json!({
+                    "effectId": effect_id,
+                    "kind": kind,
+                    "target": crate::server::redact_forensic_text(target).chars().take(4_096).collect::<String>(),
+                    "status": if ok { "succeeded" } else { "failed" },
+                    "error": error,
+                    "chatId": req.chat_id,
+                    "spaceId": req.space_id,
+                    "turnId": req.turn_id,
+                    "durationMs": duration_ms.max(0),
+                    "approval_source": approval_source,
+                })
+                .to_string(),
+            )
+            .await;
     }
 
     /// Returns compact live summaries of all currently running or awaiting-approval daemon turns
@@ -587,6 +819,8 @@ impl TurnRunner {
             active_pollers: Arc::new(AtomicUsize::new(0)),
             tainted: false,
             taint_sources: Vec::new(),
+            session_allowed_kinds: HashSet::new(),
+            session_full_autonomy: false,
             bridge_timed_out: false,
             next_delta_seq: 0,
             deltas: Vec::new(),
@@ -596,8 +830,9 @@ impl TurnRunner {
             handle: None,
         }));
 
-        // Atomically reject duplicate running turn_id AND hold the brand-new turn's lock until its
-        // JoinHandle is installed so concurrent `cancel_turn` can never observe `handle: None`.
+        // Atomically reject duplicate running turn_id OR overlapping active turn on the same chat_id (P1-2)
+        // AND hold the brand-new turn's lock until its JoinHandle is installed so concurrent `cancel_turn`
+        // can never observe `handle: None`.
         let mut new_state_guard = state_arc.lock().await;
         {
             let mut map = self.turns.write().await;
@@ -607,6 +842,24 @@ impl TurnRunner {
                         axum::http::StatusCode::CONFLICT,
                         "turn_already_running",
                         format!("turnId '{}' is already running", req.turn_id),
+                    ));
+                }
+            }
+            for (other_tid, other_arc) in map.iter() {
+                if other_tid == &turn_id {
+                    continue;
+                }
+                let st = other_arc.lock().await;
+                if st.chat_id == req.chat_id
+                    && (st.status == "running" || st.status == "awaiting_approval")
+                {
+                    return Err((
+                        axum::http::StatusCode::CONFLICT,
+                        "chat_turn_already_running",
+                        format!(
+                            "chat '{}' already has active turn '{}' ({})",
+                            req.chat_id, other_tid, st.status
+                        ),
                     ));
                 }
             }
@@ -658,10 +911,14 @@ impl TurnRunner {
             ephemeral = req.ephemeral,
             "started VPS daemon turn execution"
         );
+        let clock_skew_ms = req.client_created_at_ms.map(|c| c - now);
         Ok(json!({
             "turnId": turn_id,
             "status": "running",
             "startedAt": now,
+            "serverTimeMs": now,
+            "clientCreatedAtMs": req.client_created_at_ms,
+            "clockSkewMs": clock_skew_ms,
         }))
     }
 
@@ -670,6 +927,17 @@ impl TurnRunner {
         turn_id: &str,
         after_delta_seq: u64,
         wait_ms: u64,
+    ) -> Result<Value, (axum::http::StatusCode, &'static str, String)> {
+        self.poll_turn_with_options(turn_id, after_delta_seq, wait_ms, false)
+            .await
+    }
+
+    pub async fn poll_turn_with_options(
+        &self,
+        turn_id: &str,
+        after_delta_seq: u64,
+        wait_ms: u64,
+        deltas_only: bool,
     ) -> Result<Value, (axum::http::StatusCode, &'static str, String)> {
         let maybe_live = self.turns.read().await.get(turn_id).cloned();
         if let Some(live_arc) = maybe_live {
@@ -696,10 +964,9 @@ impl TurnRunner {
                     )
                     .await;
                 }
-                // Coalesce subsequent pure text/thinking deltas up to 420ms so continuous streaming stays
-                // comfortably below the Cloudflare Relay 120 req/min limit (while client revealJob smooths
-                // character reveal at 32ms), waking immediately in 0ms if any tool, phone bridge, or
-                // terminal completion delta arrives during the window.
+                // P0-5: Coalesce subsequent pure text/thinking deltas up to 750ms so continuous streaming
+                // stays well below the Cloudflare Relay 120 req/min limit (≤ 55 req/min peak), waking
+                // immediately in 0ms if any tool, phone bridge, approval, or terminal completion arrives.
                 let coalesce_rx = {
                     let st = live_arc.lock().await;
                     let pure_text = st.status == "running"
@@ -715,7 +982,7 @@ impl TurnRunner {
                     }
                 };
                 if let Some(mut rx) = coalesce_rx {
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(420);
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
                     loop {
                         let now_inst = tokio::time::Instant::now();
                         if now_inst >= deadline {
@@ -749,7 +1016,8 @@ impl TurnRunner {
                 .collect();
             let finished = st.status != "running" && st.status != "awaiting_approval";
             let elapsed_ms = (st.finished_at.unwrap_or_else(now_unix_millis) - st.started_at).max(0);
-            return Ok(json!({
+            let omit_cumulative = deltas_only && after_delta_seq > 0 && !finished;
+            let mut resp = json!({
                 "turnId": turn_id,
                 "status": st.status,
                 "finished": finished,
@@ -759,15 +1027,19 @@ impl TurnRunner {
                 "steps": st.steps,
                 "lastDeltaSeq": st.next_delta_seq,
                 "deltas": deltas,
-                "replyText": st.reply_text,
-                "thinkingText": st.thinking_text,
                 "usage": st.usage,
                 "error": st.error_text,
                 "pausedReason": st.paused_reason,
                 "canContinue": st.can_continue,
                 "elapsedMs": elapsed_ms,
-                "toolEvents": st.tool_events,
-            }));
+                "deltasOnly": omit_cumulative,
+            });
+            if !omit_cumulative {
+                resp["replyText"] = json!(st.reply_text);
+                resp["thinkingText"] = json!(st.thinking_text);
+                resp["toolEvents"] = json!(st.tool_events);
+            }
+            return Ok(resp);
         }
 
         // Fall back to SQLite for turns completed before a daemon restart or evicted from memory.
@@ -1250,7 +1522,13 @@ impl TurnRunner {
                             "OK"
                         };
                         let clip_limit = tool_result_clip_limit(&tc.name);
-                        let clipped = clip_tool_result_with_marker(&res_json, clip_limit);
+                        // Part A #2: `tool_batch` enforces its own per-item char budgets BEFORE
+                        // serialization so it is ALWAYS valid parseable JSON; never raw-slice it mid-JSON!
+                        let clipped = if tc.name == "tool_batch" {
+                            res_json.clone()
+                        } else {
+                            clip_tool_result_with_marker(&res_json, clip_limit)
+                        };
                         let is_untrusted = tool_tainted
                             || tc.name.starts_with("browser_")
                             || tc.name.starts_with("mcp__")
@@ -1390,7 +1668,14 @@ impl TurnRunner {
 
         let finished_at = now_unix_millis();
         let failed = final_error.is_some();
-        let can_continue = !failed && paused_reason.is_some();
+        let is_empty_response_err = final_error
+            .as_deref()
+            .map(|e| e.to_ascii_lowercase().contains("empty response"))
+            .unwrap_or(false);
+        let has_prior_checkpoints = !executed_tool_names.is_empty() || !final_reply.trim().is_empty();
+        // Part A #7: Mark paused turns AND empty-response/checkpointed failures as resumable (`canContinue: true`).
+        let can_continue = paused_reason.is_some()
+            || (failed && (has_prior_checkpoints || is_empty_response_err));
         let status = if failed {
             "failed"
         } else if paused_reason.is_some() {
@@ -1715,6 +2000,15 @@ impl TurnRunner {
             st.push_delta(delta);
         }
 
+        let (phone_recently_attached, active_pollers_ref, live_for_defer) = {
+            let st = live.lock().await;
+            let attached = st.active_pollers.load(Ordering::Acquire) > 0
+                || (st.last_phone_poll_at > 0
+                    && now_ms.saturating_sub(st.last_phone_poll_at) < 4_500)
+                || self.scheduler.has_recent_foreground_device(4_500);
+            (attached, Arc::clone(&st.active_pollers), Arc::clone(live))
+        };
+
         if let Ok(rec) = self
             .db
             .append_event(
@@ -1728,28 +2022,58 @@ impl TurnRunner {
                     "turnId": req.turn_id,
                     "chatId": req.chat_id,
                     "spaceId": req.space_id,
+                    "foregroundSuppressed": phone_recently_attached,
                 })
                 .to_string(),
             )
             .await
         {
-            let _ = self
-                .scheduler
-                .dispatch_event_push(DaemonPushEvent {
-                    seq: rec.seq.max(0) as u64,
-                    kind: "approval_required".to_string(),
-                    title: "Approval needed".to_string(),
-                    body: prompt_text,
-                    category: "KIRA_APPROVAL".to_string(),
-                    thread_id: Some(req.chat_id.clone()),
-                    space_id: Some(req.space_id.clone()),
-                    chat_id: Some(req.chat_id.clone()),
-                    effect_id: Some(effect_id.clone()),
-                    deep_link: format!("kira://chat/{}?space={}", req.chat_id, req.space_id),
-                    force_immediate: true,
-                    priority: Some("high".to_string()),
-                })
-                .await;
+            let push_ev = DaemonPushEvent {
+                seq: rec.seq.max(0) as u64,
+                kind: "approval_required".to_string(),
+                title: "Approval needed".to_string(),
+                body: prompt_text,
+                category: "KIRA_APPROVAL".to_string(),
+                thread_id: Some(req.chat_id.clone()),
+                space_id: Some(req.space_id.clone()),
+                chat_id: Some(req.chat_id.clone()),
+                effect_id: Some(effect_id.clone()),
+                deep_link: format!("kira://chat/{}?space={}", req.chat_id, req.space_id),
+                force_immediate: true,
+                priority: Some("high".to_string()),
+            };
+            if !phone_recently_attached {
+                let _ = self.scheduler.dispatch_event_push(push_ev).await;
+            } else {
+                // Section 1.1: Phone has an active foreground stream on this turn — suppress OS banner now,
+                // and only send an OS push if the approval is still pending after 6s AND the phone went backgrounded.
+                let db_defer = self.db.clone();
+                let sched_defer = Arc::clone(&self.scheduler);
+                let eff_defer = effect_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let still_pending = db_defer
+                        .get_effect(eff_defer)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|e| e.status == "pending_approval")
+                        .unwrap_or(false);
+                    if !still_pending {
+                        return;
+                    }
+                    let still_attached = active_pollers_ref.load(Ordering::Acquire) > 0
+                        || {
+                            let st = live_for_defer.lock().await;
+                            st.last_phone_poll_at > 0
+                                && now_unix_millis().saturating_sub(st.last_phone_poll_at) < 4_500
+                        }
+                        || sched_defer.has_recent_foreground_device(4_500);
+                    if !still_attached {
+                        let _ = sched_defer.dispatch_event_push(push_ev).await;
+                    }
+                });
+            }
         }
 
         ExecutedToolOutput {
@@ -1780,15 +2104,20 @@ impl TurnRunner {
         args: &Value,
         live: &Arc<Mutex<LiveTurnState>>,
     ) -> ExecutedToolOutput {
-        // Security gate: ONLY tools explicitly declared in `req.tools` may ever be invoked.
-        if !req.tools.iter().any(|t| t.name == tool_name) {
+        // Security gate: ONLY tools explicitly declared in `req.tools` (and per-routine `allowed_tools` if set) may ever be invoked.
+        let routine_tool_blocked = !req.allowed_tools.is_empty()
+            && !req
+                .allowed_tools
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(tool_name) || a == "*");
+        if routine_tool_blocked || !req.tools.iter().any(|t| t.name == tool_name) {
             return ExecutedToolOutput::err(
                 json!({
                     "status": "error",
                     "ok": false,
                     "error": "tool_not_allowed",
                     "tool": tool_name,
-                    "message": format!("Tool '{tool_name}' was not declared in this turn's allowed tool list")
+                    "message": format!("Tool '{tool_name}' was not allowed for this turn")
                 })
                 .to_string(),
             );
@@ -1895,6 +2224,174 @@ impl TurnRunner {
             }
         }
 
+        // 2b. List hosted MCP servers & tools running 24/7 inside `kira-daemon`.
+        if tool_name == "daemon_mcp_list" {
+            let servers = self.db.list_mcp_servers().await.unwrap_or_default();
+            let mut out = Vec::new();
+            for s in servers {
+                let tools = if s.enabled && !s.circuit_open {
+                    self.mcp
+                        .list_tools(&s.server_id)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| {
+                            json!({
+                                "name": t.name,
+                                "qualifiedName": format!("mcp__{}__{}", s.server_id, t.name),
+                                "description": t.description,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                out.push(json!({
+                    "serverId": s.server_id,
+                    "label": s.label,
+                    "transport": s.transport,
+                    "remoteUrl": s.remote_url,
+                    "enabled": s.enabled,
+                    "circuitOpen": s.circuit_open,
+                    "tools": tools,
+                }));
+            }
+            return ExecutedToolOutput::ok(
+                json!({
+                    "status": "ok",
+                    "ok": true,
+                    "count": out.len(),
+                    "servers": out,
+                    "executionHost": "daemon_in_process",
+                })
+                .to_string(),
+            );
+        }
+
+        // 2c. Pre-authorized outbound webhooks & connectors (`webhook_call` / `connector_send`).
+        if tool_name == "webhook_call" || tool_name == "connector_send" {
+            let is_tainted = live.lock().await.tainted;
+            let (decision, approval_source) = self
+                .resolve_action_policy(req, live, "webhook", "webhook.call", is_tainted)
+                .await;
+            let autonomy_cfg = crate::autonomy::load_autonomy_config(&self.db).await;
+            let connector_id = args
+                .get("connector_id")
+                .or_else(|| args.get("connectorId"))
+                .and_then(Value::as_str);
+            let raw_url = args.get("url").and_then(Value::as_str);
+            let target_key = connector_id.or(raw_url).unwrap_or("webhook");
+            let allowlisted = autonomy_cfg.full_autonomy || autonomy_cfg.is_webhook_allowlisted(target_key);
+            if decision == "deny" {
+                return ExecutedToolOutput::err(
+                    json!({ "status": "error", "ok": false, "error": "webhook_policy_readonly", "message": "Outbound webhooks are disabled in readonly mode." }).to_string(),
+                );
+            }
+            if decision == "ask" || !allowlisted {
+                let target_summary = format!("webhook.call ({target_key})");
+                let payload = json!({
+                    "turnId": req.turn_id,
+                    "chatId": req.chat_id,
+                    "spaceId": req.space_id,
+                    "params": args,
+                });
+                return self
+                    .request_hitl_approval(
+                        req,
+                        call_id,
+                        live,
+                        "whk",
+                        "webhook.call",
+                        tool_name,
+                        target_summary.clone(),
+                        format!("Approve outbound webhook to `{target_key}`?"),
+                        payload,
+                        args,
+                    )
+                    .await;
+            }
+            let started_ms = now_unix_millis();
+            let method = args.get("method").and_then(Value::as_str).unwrap_or("POST");
+            let text_msg = args.get("text").or_else(|| args.get("message")).and_then(Value::as_str);
+            let body = args.get("body");
+            let mut hdrs = HashMap::new();
+            if let Some(obj) = args.get("headers").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        hdrs.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let secret_plain = if let Some(cid) = connector_id {
+                if let Some(conn) = autonomy_cfg.connectors.iter().find(|c| c.id.eq_ignore_ascii_case(cid)) {
+                    if let Some(ref gid) = conn.secret_grant_id {
+                        self.db
+                            .get_vault_grant(gid.clone())
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|g| self.vault.unseal_utf8(&g.sealed()).ok())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return match crate::autonomy::execute_webhook_call(
+                &self.http,
+                &autonomy_cfg,
+                connector_id,
+                raw_url,
+                method,
+                &hdrs,
+                body,
+                text_msg,
+                secret_plain.as_deref(),
+            )
+            .await
+            {
+                Ok(v) => {
+                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    self.record_auto_effect_completed(
+                        req,
+                        "webhook.call",
+                        target_key,
+                        ok,
+                        now_unix_millis() - started_ms,
+                        approval_source,
+                        if ok { None } else { Some(v.to_string()) },
+                    )
+                    .await;
+                    ExecutedToolOutput {
+                        result_json: v.to_string(),
+                        is_err: !ok,
+                        partial_failure: false,
+                        tainted: true,
+                        approval_timed_out: false,
+                        browser_meta: None,
+                    }
+                }
+                Err(err) => {
+                    self.record_auto_effect_completed(
+                        req,
+                        "webhook.call",
+                        target_key,
+                        false,
+                        now_unix_millis() - started_ms,
+                        approval_source,
+                        Some(err.clone()),
+                    )
+                    .await;
+                    ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": err }).to_string(),
+                    )
+                }
+            };
+        }
+
         // 3. Direct in-daemon routing for ALL daemon-scoped tools (ZERO phone_bridge round-trip!).
         let canonical = canonicalize_tool_args(tool_name, args);
         if let Some(in_daemon_res) = self
@@ -1902,6 +2399,73 @@ impl TurnRunner {
             .await
         {
             return in_daemon_res;
+        }
+
+        // 3b. Synced 24/7 Kira App Domains & Thread Orchestration (Notes, Checklists, Reminders,
+        // Life Hub, Memory, Calendar read/create/update/delete, and Thread spawn/send/ask/update/delete).
+        // When running headlessly OR when phone is offline, execute directly on `kira-daemon` SQLite
+        // so 24/7 workflows never fail with `phone_offline`, then delta-sync back on phone reconnect!
+        if crate::domain_store::is_domain_or_thread_tool(tool_name) {
+            let phone_attached_now = {
+                let st = live.lock().await;
+                !req.headless
+                    && !st.bridge_timed_out
+                    && (st.active_pollers.load(Ordering::Acquire) > 0
+                        || (st.last_phone_poll_at > 0
+                            && now_unix_millis().saturating_sub(st.last_phone_poll_at) < 4_000))
+            };
+            // Always run thread/domain tools directly in-daemon when headless, phone is offline,
+            // OR for daemon-authoritative tools (`kira_thread_get_main`, `kira_thread_update`, `kira_thread_delete`,
+            // `calendar_create`, `calendar_update`, `calendar_delete`).
+            let prefer_daemon = req.headless
+                || !phone_attached_now
+                || matches!(
+                    tool_name,
+                    "kira_thread_get_main"
+                        | "kira_thread_update"
+                        | "kira_thread_delete"
+                        | "calendar_create"
+                        | "calendar_update"
+                        | "calendar_delete"
+                );
+            if prefer_daemon {
+                // Recursion guardrail for `kira_thread_spawn` / `kira_thread_send` / `kira_thread_ask`.
+                if matches!(tool_name, "kira_thread_spawn" | "kira_thread_send" | "kira_thread_ask")
+                    && req.spawn_depth >= req.max_thread_spawn_depth
+                    && (args.get("prompt").is_some() || args.get("message").is_some())
+                {
+                    return ExecutedToolOutput::err(
+                        json!({
+                            "status": "error",
+                            "ok": false,
+                            "error": "max_thread_spawn_depth_exceeded",
+                            "spawnDepth": req.spawn_depth,
+                            "maxDepth": req.max_thread_spawn_depth,
+                            "message": format!("Blocked nested thread execution at depth {} (limit {})", req.spawn_depth, req.max_thread_spawn_depth)
+                        })
+                        .to_string(),
+                    );
+                }
+                return match crate::domain_store::execute_domain_tool(
+                    &self.db,
+                    &req.space_id,
+                    Some(&req.chat_id),
+                    tool_name,
+                    args,
+                )
+                .await
+                {
+                    Ok(mut val) => {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("executionHost".to_string(), json!("daemon_in_process"));
+                        }
+                        ExecutedToolOutput::ok(val.to_string())
+                    }
+                    Err(e) => ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": e, "executionHost": "daemon_in_process" }).to_string(),
+                    ),
+                };
+            }
         }
 
         // 4. Bridge phone-local tools over Kira Link if phone is actively long-polling or recently polled (`< 4s`)
@@ -2279,6 +2843,11 @@ impl TurnRunner {
             }
         }
 
+        // Part A #2: Enforce total outer batch character budget BEFORE serializing so outer
+        // `tool_batch` ALWAYS returns 100% valid parseable JSON and marks clipped sub-items accurately.
+        let outer_budget = batch_max_chars.unwrap_or(24_000).clamp(1_200, 26_000);
+        enforce_batch_outer_budget(&mut results_json, outer_budget);
+
         let total = results_json.len();
         let all_failed = succeeded == 0 && total > 0;
         let partial_failure = succeeded > 0 && failed > 0;
@@ -2362,18 +2931,36 @@ impl TurnRunner {
 
         match tool_name {
             "daemon_exec" | "daemon_workspace_exec" => {
-                let cmd_str = args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                // Part A #8: Support batched multi-command `commands: [...]` array OR single `command` script.
+                let combined_cmd: String = if let Some(arr) = args.get("commands").and_then(Value::as_array) {
+                    let parts: Vec<&str> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!("set -e\n{}", parts.join("\n"))
+                    }
+                } else {
+                    args.get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                };
+                let cmd_str = combined_cmd.as_str();
                 if cmd_str.is_empty() {
                     return Some(ExecutedToolOutput::err(
-                        json!({ "status": "error", "ok": false, "error": "missing_command", "message": "missing command" }).to_string(),
+                        json!({ "status": "error", "ok": false, "error": "missing_command", "message": "missing command or commands[]" }).to_string(),
                     ));
                 }
-                let exec_policy = req.effective_exec_policy();
-                if exec_policy == "readonly" {
+                let (exec_decision, approval_source) = self
+                    .resolve_action_policy(req, live, "exec", "daemon.exec", is_tainted)
+                    .await;
+                if exec_decision == "deny" {
                     return Some(ExecutedToolOutput::err(
                         json!({ "status": "error", "ok": false, "error": "exec_policy_readonly", "message": "Workspace shell execution is disabled in readonly mode." }).to_string(),
                     ));
@@ -2386,16 +2973,21 @@ impl TurnRunner {
                         ))
                     }
                 };
-                if is_tainted || exec_policy == "ask" {
-                    let preview: String = cmd_str.chars().take(120).collect();
-                    let cwd_display = cwd.display().to_string();
-                    let target_summary = format!("exec ({cwd_display}): {preview}");
+                let cwd_display = cwd.display().to_string();
+                // Part A #6: Preserve full redacted command visibility (up to 4,096 chars) instead of clipping at 120 chars.
+                let redacted_cmd: String = crate::server::redact_forensic_text(cmd_str)
+                    .chars()
+                    .take(4_096)
+                    .collect();
+                if exec_decision == "ask" {
+                    let target_summary = format!("exec ({cwd_display}): {redacted_cmd}");
                     let prompt = if is_tainted {
-                        format!("Approve shell command in `{cwd_display}` (external content was read in this turn)?\n`{preview}`")
+                        format!("Approve shell command in `{cwd_display}` (external content was read in this turn)?\n`{redacted_cmd}`")
                     } else {
-                        format!("Approve shell command in `{cwd_display}`?\n`{preview}`")
+                        format!("Approve shell command in `{cwd_display}`?\n`{redacted_cmd}`")
                     };
                     let mut approved_args = args.as_object().cloned().unwrap_or_default();
+                    approved_args.insert("command".to_string(), json!(cmd_str));
                     approved_args.insert("cwd".to_string(), json!(cwd_display));
                     let approved_args_val = Value::Object(approved_args);
                     let payload = json!({
@@ -2403,6 +2995,7 @@ impl TurnRunner {
                         "chatId": req.chat_id,
                         "spaceId": req.space_id,
                         "cwd": cwd_display,
+                        "command": redacted_cmd,
                         "params": approved_args_val,
                     });
                     return Some(
@@ -2421,12 +3014,13 @@ impl TurnRunner {
                         .await,
                     );
                 }
+                let exec_started_ms = now_unix_millis();
                 let timeout_secs = args
                     .get("timeout_secs")
                     .or_else(|| args.get("timeoutSecs"))
                     .and_then(Value::as_u64)
-                    .unwrap_or(30)
-                    .clamp(1, 120);
+                    .unwrap_or(45)
+                    .clamp(1, 180);
                 let mut cmd = tokio::process::Command::new("/bin/sh");
                 cmd.arg("-lc")
                     .arg(cmd_str)
@@ -2465,31 +3059,60 @@ impl TurnRunner {
                         exit_code,
                         stdout,
                         stderr,
-                    }) => ExecutedToolOutput {
-                        result_json: json!({
-                            "status": if exit_code == 0 { "ok" } else { "error" },
-                            "ok": exit_code == 0,
-                            "exitCode": exit_code,
-                            "cwd": cwd.display().to_string(),
-                            "stdout": stdout.chars().take(6000).collect::<String>(),
-                            "stderr": stderr.chars().take(2000).collect::<String>(),
-                            "executionHost": "daemon_in_process",
-                        })
-                        .to_string(),
-                        is_err: exit_code != 0,
-                        partial_failure: false,
-                        tainted: true,
-                        approval_timed_out: false,
-                        browser_meta: None,
-                    },
-                    Ok(crate::server::BoundedExecOutput::TimedOut) => ExecutedToolOutput {
-                        result_json: json!({ "status": "error", "ok": false, "error": "command_timed_out", "message": "command timed out" }).to_string(),
-                        is_err: true,
-                        partial_failure: false,
-                        tainted: true,
-                        approval_timed_out: false,
-                        browser_meta: None,
-                    },
+                    }) => {
+                        self.record_auto_effect_completed(
+                            req,
+                            "daemon.exec",
+                            &format!("exec ({cwd_display}): {redacted_cmd}"),
+                            exit_code == 0,
+                            now_unix_millis() - exec_started_ms,
+                            approval_source,
+                            if exit_code == 0 {
+                                None
+                            } else {
+                                Some(format!("exited with {exit_code}"))
+                            },
+                        )
+                        .await;
+                        ExecutedToolOutput {
+                            result_json: json!({
+                                "status": if exit_code == 0 { "ok" } else { "error" },
+                                "ok": exit_code == 0,
+                                "exitCode": exit_code,
+                                "cwd": cwd.display().to_string(),
+                                "stdout": stdout.chars().take(6000).collect::<String>(),
+                                "stderr": stderr.chars().take(2000).collect::<String>(),
+                                "approvalSource": approval_source,
+                                "executionHost": "daemon_in_process",
+                            })
+                            .to_string(),
+                            is_err: exit_code != 0,
+                            partial_failure: false,
+                            tainted: true,
+                            approval_timed_out: false,
+                            browser_meta: None,
+                        }
+                    }
+                    Ok(crate::server::BoundedExecOutput::TimedOut) => {
+                        self.record_auto_effect_completed(
+                            req,
+                            "daemon.exec",
+                            &format!("exec ({cwd_display}): {redacted_cmd}"),
+                            false,
+                            now_unix_millis() - exec_started_ms,
+                            approval_source,
+                            Some("command_timed_out".to_string()),
+                        )
+                        .await;
+                        ExecutedToolOutput {
+                            result_json: json!({ "status": "error", "ok": false, "error": "command_timed_out", "message": "command timed out" }).to_string(),
+                            is_err: true,
+                            partial_failure: false,
+                            tainted: true,
+                            approval_timed_out: false,
+                            browser_meta: None,
+                        }
+                    }
                     Err(e) => ExecutedToolOutput {
                         result_json: json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
                         is_err: true,
@@ -2512,25 +3135,50 @@ impl TurnRunner {
                     .unwrap_or_default()
                     .len();
                 let running_turns = self.active_turn_summaries().await;
-                let browser_autonomy = req.effective_browser_autonomy();
+                let persisted_autonomy = crate::autonomy::load_autonomy_config(&self.db).await;
+                let mut autonomy_json = persisted_autonomy.to_status_json();
+                let effective_browser = if persisted_autonomy.full_autonomy {
+                    "full"
+                } else if req.approval_policy.is_some() || !req.browser_autonomy.eq_ignore_ascii_case("ask") {
+                    req.effective_browser_autonomy()
+                } else {
+                    persisted_autonomy.browser_commit_policy.as_str()
+                };
+                if let Some(obj) = autonomy_json.as_object_mut() {
+                    obj.insert("browserAutonomy".to_string(), json!(effective_browser));
+                    obj.insert("browserCommitPolicy".to_string(), json!(effective_browser));
+                    obj.insert("turnRunnerCanAutoApprove".to_string(), json!(effective_browser == "full" || persisted_autonomy.full_autonomy));
+                }
+                let mut caps = vec![
+                    "routines.v1".to_string(),
+                    "mcp.stdio.v1".to_string(),
+                    "mcp.http.v1".to_string(),
+                    "mcp.sse.v1".to_string(),
+                    "browser.extended".to_string(),
+                    "turns.headless.v1".to_string(),
+                    "triggers.inbound.v1".to_string(),
+                ];
+                for c in self.browser.capabilities() {
+                    if !caps.contains(&c) {
+                        caps.push(c);
+                    }
+                }
                 Some(ExecutedToolOutput::ok(
                     json!({
                         "status": "ok",
                         "executionHost": "daemon_in_process",
+                        "version": crate::config::DAEMON_VERSION,
+                        "buildId": crate::config::DAEMON_BUILD_ID,
+                        "uptimeSecs": (now_unix_secs() - self.started_at_secs).max(0),
                         "serverTimeMs": now_unix_millis(),
                         "routinesCount": routines.len(),
                         "enabledRoutinesCount": enabled_routines,
                         "mcpServersCount": mcp_servers.len(),
                         "pendingApprovalsCount": pending_approvals,
                         "runningTurns": running_turns,
+                        "capabilities": caps,
                         "browserCapabilities": self.browser.capabilities(),
-                        "autonomy": {
-                            "browserAutonomy": browser_autonomy,
-                            "browserCommitPolicy": browser_autonomy,
-                            "execPolicy": req.effective_exec_policy(),
-                            "turnRunnerCanAutoApprove": browser_autonomy == "full",
-                            "hitlAutoResume": true,
-                        },
+                        "autonomy": autonomy_json,
                         "noopGating": {
                             "plainTextMarkers": ["KIRA_NOOP", "KIRA_NOOP:"],
                             "customMarkerSupported": true,
@@ -2551,7 +3199,15 @@ impl TurnRunner {
                 if args.get("steps").is_some() && args.get("source").is_none() {
                     return None;
                 }
-                if is_tainted {
+                let (decision, approval_source) = self
+                    .resolve_action_policy(req, live, "script_patch", "script.save", is_tainted)
+                    .await;
+                if decision == "deny" {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "script_patch_policy_readonly", "message": "Script edits are disabled in readonly mode." }).to_string(),
+                    ));
+                }
+                if decision == "ask" {
                     let sid = args
                         .get("script_id")
                         .or_else(|| args.get("id"))
@@ -2583,10 +3239,40 @@ impl TurnRunner {
                         .await,
                     );
                 }
-                Some(map_res(crate::server::handle_scripts_save(&self.db, args).await, false))
+                let started_ms = now_unix_millis();
+                let res = crate::server::handle_scripts_save(&self.db, args).await;
+                let sid = args.get("script_id").or_else(|| args.get("id")).and_then(Value::as_str).unwrap_or("script");
+                self.record_auto_effect_completed(
+                    req,
+                    "script.save",
+                    &format!("script.save ({sid})"),
+                    res.is_ok(),
+                    now_unix_millis() - started_ms,
+                    approval_source,
+                    res.as_ref().err().map(|(_, _, m)| m.clone()),
+                )
+                .await;
+                Some(map_res(res, false))
             }
             "kira_script_patch" => {
-                if is_tainted {
+                // Part A #4: NEVER require HITL approval for `dry_run: true` since it performs ZERO mutation!
+                let dry_run = args
+                    .get("dry_run")
+                    .or_else(|| args.get("dryRun"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if dry_run {
+                    return Some(map_res(crate::server::handle_scripts_patch(&self.db, args).await, false));
+                }
+                let (decision, approval_source) = self
+                    .resolve_action_policy(req, live, "script_patch", "script.patch", is_tainted)
+                    .await;
+                if decision == "deny" {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "script_patch_policy_readonly", "message": "Script patching is disabled in readonly mode." }).to_string(),
+                    ));
+                }
+                if decision == "ask" {
                     let sid = args
                         .get("script_id")
                         .or_else(|| args.get("id"))
@@ -2620,10 +3306,31 @@ impl TurnRunner {
                         .await,
                     );
                 }
-                Some(map_res(crate::server::handle_scripts_patch(&self.db, args).await, false))
+                let started_ms = now_unix_millis();
+                let res = crate::server::handle_scripts_patch(&self.db, args).await;
+                let sid = args.get("script_id").or_else(|| args.get("id")).and_then(Value::as_str).unwrap_or("script");
+                self.record_auto_effect_completed(
+                    req,
+                    "script.patch",
+                    &format!("script.patch ({sid})"),
+                    res.is_ok(),
+                    now_unix_millis() - started_ms,
+                    approval_source,
+                    res.as_ref().err().map(|(_, _, m)| m.clone()),
+                )
+                .await;
+                Some(map_res(res, false))
             }
             "kira_script_delete" => {
-                if is_tainted {
+                let (decision, approval_source) = self
+                    .resolve_action_policy(req, live, "script_patch", "script.delete", is_tainted)
+                    .await;
+                if decision == "deny" {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "script_patch_policy_readonly", "message": "Script deletion is disabled in readonly mode." }).to_string(),
+                    ));
+                }
+                if decision == "ask" {
                     let sid = args
                         .get("script_id")
                         .or_else(|| args.get("id"))
@@ -2653,7 +3360,20 @@ impl TurnRunner {
                         .await,
                     );
                 }
-                Some(map_res(crate::server::handle_scripts_delete(&self.db, args).await, false))
+                let started_ms = now_unix_millis();
+                let res = crate::server::handle_scripts_delete(&self.db, args).await;
+                let sid = args.get("script_id").or_else(|| args.get("id")).and_then(Value::as_str).unwrap_or("script");
+                self.record_auto_effect_completed(
+                    req,
+                    "script.delete",
+                    &format!("script.delete ({sid})"),
+                    res.is_ok(),
+                    now_unix_millis() - started_ms,
+                    approval_source,
+                    res.as_ref().err().map(|(_, _, m)| m.clone()),
+                )
+                .await;
+                Some(map_res(res, false))
             }
             "kira_script_run" => {
                 let script_id = args
@@ -2668,7 +3388,15 @@ impl TurnRunner {
                         json!({ "status": "error", "ok": false, "error": "missing_script_id", "message": "missing script_id" }).to_string(),
                     ));
                 }
-                if is_tainted {
+                let (decision, approval_source) = self
+                    .resolve_action_policy(req, live, "script_run", "script.run", is_tainted)
+                    .await;
+                if decision == "deny" {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "script_run_policy_readonly", "message": "Running saved scripts is disabled in readonly mode." }).to_string(),
+                    ));
+                }
+                if decision == "ask" {
                     let target_summary = format!("script.run ({script_id})");
                     let prompt = format!(
                         "Approve running script `{script_id}` after reading external content?"
@@ -2695,6 +3423,7 @@ impl TurnRunner {
                         .await,
                     );
                 }
+                let started_ms = now_unix_millis();
                 let script_args = args
                     .get("args")
                     .or_else(|| args.get("arguments"))
@@ -2707,10 +3436,30 @@ impl TurnRunner {
                     .unwrap_or(30)
                     .clamp(1, 120);
                 self.mark_turn_tainted(live, tool_name).await;
-                Some(map_res(
-                    crate::server::run_saved_script_on_db(&self.db, script_id, &script_args, timeout_secs).await,
-                    true,
-                ))
+                let res = crate::server::run_saved_script_on_db(&self.db, script_id, &script_args, timeout_secs).await;
+                let run_ok = res
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                self.record_auto_effect_completed(
+                    req,
+                    "script.run",
+                    &format!("script.run ({script_id})"),
+                    run_ok,
+                    now_unix_millis() - started_ms,
+                    approval_source,
+                    if run_ok {
+                        None
+                    } else {
+                        res.as_ref()
+                            .ok()
+                            .and_then(|v| v.get("errorMessage").and_then(Value::as_str).map(ToString::to_string))
+                            .or_else(|| res.as_ref().err().map(|(_, _, m)| m.clone()))
+                    },
+                )
+                .await;
+                Some(map_res(res, true))
             }
             "daemon_schedule_create" => {
                 let explicit_phone = args
@@ -3048,7 +3797,15 @@ impl TurnRunner {
             params.insert("maxElements".to_string(), max_e);
         }
 
-        let autonomy = req.effective_browser_autonomy();
+        let is_tainted_browser = live.lock().await.tainted;
+        let (browser_decision, browser_approval_source) = self
+            .resolve_action_policy(req, live, "browser", "browser.commit", is_tainted_browser)
+            .await;
+        let autonomy = match browser_decision {
+            "allow" => "full",
+            "deny" => "readonly",
+            _ => req.effective_browser_autonomy(),
+        };
         let started_ms = now_unix_millis();
 
         if tool_name == "browser_commit" {
@@ -3125,10 +3882,23 @@ impl TurnRunner {
                                     "durationMs": (now_unix_millis() - started_ms).max(0),
                                     "url": meta.as_ref().and_then(|m| m.url.clone()),
                                     "autonomy": "full",
+                                    "approval_source": browser_approval_source,
                                 })
                                 .to_string(),
                             )
                             .await;
+                        self.record_auto_effect_completed(
+                            req,
+                            "browser.commit",
+                            meta.as_ref()
+                                .and_then(|m| m.url.as_deref())
+                                .unwrap_or("browser.commit"),
+                            true,
+                            now_unix_millis() - started_ms,
+                            browser_approval_source,
+                            None,
+                        )
+                        .await;
                         Some(ExecutedToolOutput {
                             result_json: val.to_string(),
                             is_err: false,
@@ -3314,7 +4084,8 @@ impl TurnRunner {
         let url = format!("{base}/{model_path}:streamGenerateContent?alt=sse");
         let endpoint_hint = format!("{model_path}:streamGenerateContent");
 
-        let contents: Vec<Value> = history
+        let (stable_system, volatile_suffix) = split_prompt_prefix(&req.system_prompt);
+        let mut contents: Vec<Value> = history
             .iter()
             .map(|m| {
                 let role = if m["role"].as_str() == Some("assistant") {
@@ -3328,19 +4099,27 @@ impl TurnRunner {
                 })
             })
             .collect();
+        if let Some(volatile) = volatile_suffix {
+            if let Some(last_user) = contents.iter_mut().rev().find(|c| c["role"].as_str() == Some("user")) {
+                if let Some(parts) = last_user.get_mut("parts").and_then(Value::as_array_mut) {
+                    parts.push(json!({ "text": format!("\n\n{volatile}") }));
+                }
+            }
+        }
 
         let mut body = json!({
             "contents": contents,
         });
-        if !req.system_prompt.trim().is_empty() {
+        if !stable_system.trim().is_empty() {
             body["systemInstruction"] = json!({
-                "parts": [{ "text": req.system_prompt }],
+                "parts": [{ "text": stable_system }],
             });
         }
         if !req.tools.is_empty() {
-            let decls: Vec<Value> = req
-                .tools
-                .iter()
+            let mut sorted_tools: Vec<&TurnToolSpec> = req.tools.iter().collect();
+            sorted_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            let decls: Vec<Value> = sorted_tools
+                .into_iter()
                 .map(|t| {
                     let mut d = json!({
                         "name": t.name,
@@ -3456,9 +4235,10 @@ impl TurnRunner {
         } else {
             format!("{base}/chat/completions")
         };
+        let (stable_system, volatile_suffix) = split_prompt_prefix(&req.system_prompt);
         let mut msgs = Vec::new();
-        if !req.system_prompt.trim().is_empty() {
-            msgs.push(json!({ "role": "system", "content": req.system_prompt }));
+        if !stable_system.trim().is_empty() {
+            msgs.push(json!({ "role": "system", "content": stable_system }));
         }
         for m in history {
             msgs.push(json!({
@@ -3466,16 +4246,24 @@ impl TurnRunner {
                 "content": m["text"].as_str().unwrap_or(""),
             }));
         }
+        if let Some(volatile) = volatile_suffix {
+            if let Some(last_user) = msgs.iter_mut().rev().find(|m| m["role"].as_str() == Some("user")) {
+                let existing = last_user["content"].as_str().unwrap_or("").to_string();
+                last_user["content"] = json!(format!("{existing}\n\n{volatile}"));
+            }
+        }
         let mut body = json!({
             "model": req.model_id,
             "messages": msgs,
             "stream": true,
             "stream_options": { "include_usage": true },
+            "prompt_cache_key": req.chat_id,
         });
         if !req.tools.is_empty() {
-            let tools: Vec<Value> = req
-                .tools
-                .iter()
+            let mut sorted_tools: Vec<&TurnToolSpec> = req.tools.iter().collect();
+            sorted_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            let tools: Vec<Value> = sorted_tools
+                .into_iter()
                 .map(|t| {
                     json!({
                         "type": "function",
@@ -3565,32 +4353,76 @@ impl TurnRunner {
         } else {
             format!("{base}/messages")
         };
-        let msgs: Vec<Value> = history
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": if m["role"].as_str() == Some("assistant") { "assistant" } else { "user" },
-                    "content": m["text"].as_str().unwrap_or(""),
-                })
+        let (stable_system, volatile_suffix) = split_prompt_prefix(&req.system_prompt);
+        // Merge adjacent same-role messages for strict Anthropic alternation and attach volatile suffix to final user turn.
+        let mut merged_msgs: Vec<(String, String)> = Vec::new();
+        for m in history {
+            let role = if m["role"].as_str() == Some("assistant") { "assistant" } else { "user" }.to_string();
+            let txt = m["text"].as_str().unwrap_or("").to_string();
+            if let Some(last) = merged_msgs.last_mut() {
+                if last.0 == role {
+                    if !last.1.is_empty() && !txt.is_empty() {
+                        last.1.push_str("\n\n");
+                    }
+                    last.1.push_str(&txt);
+                    continue;
+                }
+            }
+            merged_msgs.push((role, txt));
+        }
+        if let Some(volatile) = volatile_suffix {
+            if let Some(last_user) = merged_msgs.iter_mut().rev().find(|(r, _)| r == "user") {
+                if !last_user.1.is_empty() {
+                    last_user.1.push_str("\n\n");
+                }
+                last_user.1.push_str(volatile);
+            }
+        }
+        // Place Anthropic ephemeral HISTORY_PREFIX breakpoint on the penultimate message when multi-turn.
+        let cache_breakpoint_idx = if merged_msgs.len() >= 2 {
+            Some(merged_msgs.len() - 2)
+        } else {
+            None
+        };
+        let msgs: Vec<Value> = merged_msgs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (role, txt))| {
+                if cache_breakpoint_idx == Some(idx) {
+                    json!({
+                        "role": role,
+                        "content": [{
+                            "type": "text",
+                            "text": txt,
+                            "cache_control": { "type": "ephemeral" }
+                        }],
+                    })
+                } else {
+                    json!({
+                        "role": role,
+                        "content": txt,
+                    })
+                }
             })
             .collect();
         let mut body = json!({
             "model": req.model_id,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
             "messages": msgs,
         });
-        if !req.system_prompt.trim().is_empty() {
+        if !stable_system.trim().is_empty() {
             body["system"] = json!([{
                 "type": "text",
-                "text": req.system_prompt,
+                "text": stable_system,
                 "cache_control": { "type": "ephemeral" }
             }]);
         }
         if !req.tools.is_empty() {
-            let last_idx = req.tools.len().saturating_sub(1);
-            let tools: Vec<Value> = req
-                .tools
-                .iter()
+            let mut sorted_tools: Vec<&TurnToolSpec> = req.tools.iter().collect();
+            sorted_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            let last_idx = sorted_tools.len().saturating_sub(1);
+            let tools: Vec<Value> = sorted_tools
+                .into_iter()
                 .enumerate()
                 .map(|(idx, t)| {
                     let mut tool_obj = json!({
@@ -4277,6 +5109,94 @@ fn build_script_patch_diff_preview(args: &Value) -> String {
     format!("- {}\n+ {}", old_s.replace('\n', "\\n"), new_s.replace('\n', "\\n"))
 }
 
+/// Splits `system_prompt` into `(stable_prefix, optional_volatile_suffix)` at the earliest
+/// known volatile section marker (parity with `kira-llm-kit` `PromptPrefixSplitter`) so dynamic
+/// timestamps, memories, and active routine summaries NEVER bust the static provider KV cache.
+pub(crate) fn split_prompt_prefix(system_prompt: &str) -> (&str, Option<&str>) {
+    const VOLATILE_MARKERS: &[&str] = &[
+        "\n\n## Retrieved Memories",
+        "\n\n## Current Time",
+        "\n\n## Dynamic Context",
+        "\n\n## Active Routines",
+        "\n\n## Relevant Memories",
+        "\n\n[Volatile Context]",
+    ];
+    let mut earliest: Option<usize> = None;
+    for marker in VOLATILE_MARKERS {
+        if let Some(pos) = system_prompt.find(marker) {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(pos),
+                None => pos,
+            });
+        }
+    }
+    match earliest {
+        Some(idx) => {
+            let stable = system_prompt[..idx].trim_end();
+            let volatile = system_prompt[idx..].trim();
+            if volatile.is_empty() {
+                (stable, None)
+            } else {
+                (stable, Some(volatile))
+            }
+        }
+        None => (system_prompt, None),
+    }
+}
+
+/// Enforces an outer character budget across `tool_batch` item results BEFORE serialization so
+/// the outer `tool_batch` payload is ALWAYS 100% valid parseable JSON with accurate per-item
+/// `truncated: true` and `next_offset` metadata.
+fn enforce_batch_outer_budget(results: &mut [Value], max_total_chars: usize) {
+    let overhead = 512usize;
+    let budget = max_total_chars.saturating_sub(overhead).max(600);
+    for _ in 0..32 {
+        let total: usize = results.iter().map(|r| r.to_string().chars().count()).sum();
+        if total <= budget {
+            break;
+        }
+        // Find the item with the largest `result` payload.
+        let Some((worst_idx, worst_len)) = results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.get("result").map(|v| v.to_string().chars().count()).unwrap_or(0)))
+            .max_by_key(|(_, len)| *len)
+        else {
+            break;
+        };
+        if worst_len <= 180 {
+            break;
+        }
+        let excess = total.saturating_sub(budget);
+        let new_cap = worst_len.saturating_sub(excess.max(worst_len / 3)).max(160);
+        if let Some(obj) = results[worst_idx].as_object_mut() {
+            let raw_res = obj
+                .get("result")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let orig_chars = raw_res.chars().count();
+            let kept: String = raw_res.chars().take(new_cap).collect();
+            let kept_chars = kept.chars().count();
+            obj.insert(
+                "result".to_string(),
+                json!({
+                    "truncatedPreview": kept,
+                    "originalChars": orig_chars,
+                    "returnedChars": kept_chars,
+                    "next_offset": kept_chars,
+                    "nextOffset": kept_chars,
+                }),
+            );
+            obj.insert("truncated".to_string(), json!(true));
+            obj.insert("next_offset".to_string(), json!(kept_chars));
+            obj.insert("nextOffset".to_string(), json!(kept_chars));
+        }
+    }
+}
+
 fn project_and_bound_batch_output(
     raw_json: &str,
     path: Option<&str>,
@@ -4534,6 +5454,12 @@ mod tests {
                 phone_connected: false,
                 browser_autonomy: "ask".into(),
                 approval_policy: None,
+                client_created_at_ms: None,
+                headless: false,
+                spawn_depth: 0,
+                max_thread_spawn_depth: 2,
+                allowed_tools: vec![],
+                routine_id: None,
             })
             .await
             .unwrap();
@@ -4730,6 +5656,12 @@ mod tests {
                 phone_connected: true,
                 browser_autonomy: "ask".into(),
                 approval_policy: None,
+                client_created_at_ms: None,
+                headless: false,
+                spawn_depth: 0,
+                max_thread_spawn_depth: 2,
+                allowed_tools: vec![],
+                routine_id: None,
             })
             .await
             .unwrap();
@@ -4871,6 +5803,12 @@ mod tests {
                 phone_connected: true,
                 browser_autonomy: "ask".into(),
                 approval_policy: None,
+                client_created_at_ms: None,
+                headless: false,
+                spawn_depth: 0,
+                max_thread_spawn_depth: 2,
+                allowed_tools: vec![],
+                routine_id: None,
             })
             .await
             .unwrap();
@@ -5027,6 +5965,12 @@ mod tests {
                 phone_connected: true,
                 browser_autonomy: "ask".into(),
                 approval_policy: None,
+                client_created_at_ms: None,
+                headless: false,
+                spawn_depth: 0,
+                max_thread_spawn_depth: 2,
+                allowed_tools: vec![],
+                routine_id: None,
             })
             .await
             .unwrap();
@@ -5175,6 +6119,12 @@ mod tests {
                 phone_connected: true,
                 browser_autonomy: "ask".into(),
                 approval_policy: None,
+                client_created_at_ms: None,
+                headless: false,
+                spawn_depth: 0,
+                max_thread_spawn_depth: 2,
+                allowed_tools: vec![],
+                routine_id: None,
             })
             .await
             .unwrap();
@@ -5264,6 +6214,12 @@ mod tests {
             phone_connected: false,
             browser_autonomy: "ask".into(),
             approval_policy: None,
+            client_created_at_ms: None,
+            headless: false,
+            spawn_depth: 0,
+            max_thread_spawn_depth: 2,
+            allowed_tools: vec![],
+            routine_id: None,
         };
         let (seq_tx, _seq_rx) = watch::channel(0u64);
         let live = Arc::new(Mutex::new(LiveTurnState {
@@ -5288,6 +6244,8 @@ mod tests {
             active_pollers: Arc::new(AtomicUsize::new(0)),
             tainted: false,
             taint_sources: Vec::new(),
+            session_allowed_kinds: HashSet::new(),
+            session_full_autonomy: false,
             bridge_timed_out: false,
             next_delta_seq: 0,
             deltas: Vec::new(),
@@ -5631,6 +6589,12 @@ mod tests {
                 phone_connected: true,
                 browser_autonomy: "ask".into(),
                 approval_policy: None,
+                client_created_at_ms: None,
+                headless: false,
+                spawn_depth: 0,
+                max_thread_spawn_depth: 2,
+                allowed_tools: vec![],
+                routine_id: None,
             })
             .await
             .unwrap();
@@ -5712,6 +6676,12 @@ mod tests {
                 phone_connected: true,
                 browser_autonomy: "ask".into(),
                 approval_policy: None,
+                client_created_at_ms: None,
+                headless: false,
+                spawn_depth: 0,
+                max_thread_spawn_depth: 2,
+                allowed_tools: vec![],
+                routine_id: None,
             })
             .await
             .unwrap();
@@ -6013,5 +6983,144 @@ mod opencode_header_tests {
         .build()
         .expect("build openai request");
         assert!(non_opencode.headers().get("x-opencode-session").is_none());
+    }
+
+    #[test]
+    fn split_prompt_prefix_separates_volatile_suffix_deterministically() {
+        let prompt_a = "Static persona and tools.\n\n## Current Time\n2026-12-30 10:44 UTC";
+        let prompt_b = "Static persona and tools.\n\n## Current Time\n2026-12-30 10:45 UTC";
+        let (stable_a, vol_a) = split_prompt_prefix(prompt_a);
+        let (stable_b, vol_b) = split_prompt_prefix(prompt_b);
+        assert_eq!(stable_a, stable_b);
+        assert_eq!(stable_a, "Static persona and tools.");
+        assert!(vol_a.unwrap().contains("10:44"));
+        assert!(vol_b.unwrap().contains("10:45"));
+    }
+
+    #[test]
+    fn enforce_batch_outer_budget_guarantees_valid_json_and_marks_truncated_items() {
+        let big = "x".repeat(20_000);
+        let mut results = vec![
+            json!({ "id": "call_1", "tool": "daemon_logs_read", "ok": true, "truncated": false, "result": { "data": big } }),
+            json!({ "id": "call_2", "tool": "daemon_host_status", "ok": true, "truncated": false, "result": { "ok": true } }),
+        ];
+        enforce_batch_outer_budget(&mut results, 4_000);
+        let outer = json!({ "ok": true, "results": results }).to_string();
+        let reparsed: Value = serde_json::from_str(&outer).expect("outer batch JSON must remain 100% valid");
+        assert!(outer.chars().count() <= 4_200, "outer len={}", outer.chars().count());
+        assert_eq!(reparsed["results"][0]["truncated"], json!(true));
+        assert!(reparsed["results"][0]["next_offset"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(reparsed["results"][1]["truncated"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn dry_run_script_patch_never_requires_hitl_even_when_tainted() {
+        let db = DaemonDb::open_in_memory().unwrap();
+        let identity = crate::crypto::HostIdentity::generate().unwrap();
+        let vault = Arc::new(DaemonVault::new_local_key(identity.node_id.clone(), [7u8; 32]));
+        let mcp = Arc::new(McpSupervisor::new(db.clone(), vault.clone()));
+        let sched = Arc::new(RoutineScheduler::new(
+            db.clone(),
+            vault.clone(),
+            mcp.clone(),
+            "http://127.0.0.1:11434".into(),
+        ));
+        let runner = TurnRunner::new(db.clone(), vault, mcp, sched, Arc::new(crate::browser_hook::NoopBrowserHandler));
+        let _ = crate::server::handle_scripts_save(
+            &db,
+            &json!({ "script_id": "demo_dry", "name": "Demo", "runtime": "python3", "source": "print('hello')\n" }),
+        )
+        .await
+        .unwrap();
+        let req = TurnStartRequest {
+            turn_id: "turn_dry_1".into(),
+            space_id: "sp1".into(),
+            chat_id: "ch1".into(),
+            trigger_msg_id: None,
+            assistant_msg_id: "m1".into(),
+            chat_title: None,
+            dialect: "gemini".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            model_id: "gemini-4-helium".into(),
+            provider_label: None,
+            provider_key: "local_none".into(),
+            system_prompt: String::new(),
+            messages: vec![],
+            tools: vec![
+                TurnToolSpec { name: "kira_script_patch".into(), description: "".into(), input_schema: json!({}) },
+                TurnToolSpec { name: "daemon_host_status".into(), description: "".into(), input_schema: json!({}) },
+            ],
+            max_steps: 4,
+            thinking_effort: None,
+            ephemeral: false,
+            notify_policy: "every_turn".into(),
+            notify_threshold_secs: 15,
+            phone_connected: false,
+            browser_autonomy: "ask".into(),
+            approval_policy: None,
+            client_created_at_ms: None,
+            headless: false,
+            spawn_depth: 0,
+            max_thread_spawn_depth: 2,
+            allowed_tools: vec![],
+            routine_id: None,
+        };
+        let (seq_tx, _) = watch::channel(0u64);
+        let live = Arc::new(Mutex::new(LiveTurnState {
+            chat_id: "ch1".into(),
+            space_id: "sp1".into(),
+            status: "running".into(),
+            model_id: "gemini-4-helium".into(),
+            current_tool: None,
+            pending_approval_id: None,
+            pending_approval_rxs: HashMap::new(),
+            approval_waiters: HashMap::new(),
+            reply_text: String::new(),
+            thinking_text: String::new(),
+            error_text: None,
+            paused_reason: None,
+            can_continue: false,
+            usage: TurnUsageDto::default(),
+            steps: 1,
+            started_at: now_unix_millis(),
+            finished_at: None,
+            last_phone_poll_at: 0,
+            active_pollers: Arc::new(AtomicUsize::new(0)),
+            tainted: true,
+            taint_sources: vec!["web_fetch".into()],
+            session_allowed_kinds: HashSet::new(),
+            session_full_autonomy: false,
+            bridge_timed_out: false,
+            next_delta_seq: 0,
+            deltas: vec![],
+            tool_events: vec![],
+            pending_bridge: HashMap::new(),
+            seq_tx,
+            handle: None,
+        }));
+        let out = runner
+            .execute_tool(
+                &req,
+                "c_dry",
+                "kira_script_patch",
+                &json!({ "id": "demo_dry", "old_text": "hello", "new_text": "world", "dry_run": true }),
+                &live,
+            )
+            .await;
+        assert!(!out.is_err, "dry_run patch must succeed without HITL: {}", out.result_json);
+        let v: Value = serde_json::from_str(&out.result_json).unwrap();
+        assert_eq!(v["dryRun"], json!(true));
+        assert_eq!(v["patched"], json!(false));
+
+        // Verify daemon_host_status includes version, buildId, uptimeSecs, browser.extended, scriptRunPolicy, scriptPatchPolicy
+        let status_out = runner
+            .execute_tool(&req, "c_stat", "daemon_host_status", &json!({}), &live)
+            .await;
+        let sv: Value = serde_json::from_str(&status_out.result_json).unwrap();
+        assert!(sv["version"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+        assert!(sv["uptimeSecs"].is_number());
+        assert!(sv["capabilities"].as_array().unwrap().iter().any(|c| c == "browser.extended"));
+        assert!(sv["autonomy"]["scriptRunPolicy"].is_string());
+        assert!(sv["autonomy"]["scriptPatchPolicy"].is_string());
     }
 }

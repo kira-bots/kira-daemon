@@ -549,6 +549,7 @@ pub struct RoutineScheduler {
     http: reqwest::Client,
     push_lock: Arc<tokio::sync::Mutex<()>>,
     device_presence: Arc<std::sync::RwLock<std::collections::HashMap<String, DeviceForegroundPresence>>>,
+    turn_runner: std::sync::OnceLock<Arc<crate::turn_runner::TurnRunner>>,
     ollama_base_url: String,
     stale_grace_ms: i64,
     deferred_grace_ms: u64,
@@ -1130,10 +1131,27 @@ impl RoutineScheduler {
             http,
             push_lock: Arc::new(tokio::sync::Mutex::new(())),
             device_presence: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            turn_runner: std::sync::OnceLock::new(),
             ollama_base_url,
             stale_grace_ms: DEFAULT_STALE_GRACE_MS,
             deferred_grace_ms: 12_000,
         }
+    }
+
+    /// Attaches the daemon's `TurnRunner` so routines configured with `action_mode`
+    /// (`wake_agent` | `spawn_thread` | `send_to_thread`) can run 24/7 headless agent turns.
+    pub fn attach_turn_runner(&self, runner: Arc<crate::turn_runner::TurnRunner>) {
+        let _ = self.turn_runner.set(runner);
+    }
+
+    /// Returns true if any paired phone device actively polled the daemon in the foreground
+    /// within the last `within_ms` milliseconds.
+    pub fn has_recent_foreground_device(&self, within_ms: i64) -> bool {
+        let now = now_unix_millis();
+        let guard = self.device_presence.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .any(|p| p.last_seen_at > 0 && now.saturating_sub(p.last_seen_at) <= within_ms)
     }
 
     /// Atomically registers/updates a push subscription while holding `push_lock` so concurrent
@@ -1401,6 +1419,17 @@ impl RoutineScheduler {
         routine: &RoutineRow,
         occurrence_id: &str,
     ) -> Result<StepExecutionOutcome, SchedulerError> {
+        self.execute_occurrence_with_trigger_payload(routine, occurrence_id, None)
+            .await
+    }
+
+    /// Executes a routine occurrence, optionally seeded with an inbound webhook/stream trigger payload.
+    pub async fn execute_occurrence_with_trigger_payload(
+        &self,
+        routine: &RoutineRow,
+        occurrence_id: &str,
+        trigger_payload: Option<&str>,
+    ) -> Result<StepExecutionOutcome, SchedulerError> {
         let steps: Vec<RoutineStep> = match serde_json::from_str(&routine.steps_json) {
             Ok(s) => s,
             Err(e) => {
@@ -1504,6 +1533,7 @@ impl RoutineScheduler {
         let mut prev_output = checkpoints
             .last()
             .map(|c| c.output_text.clone())
+            .or_else(|| trigger_payload.map(ToString::to_string))
             .unwrap_or_default();
         let mut tainted = checkpoints.iter().any(|c| c.tainted);
         let start_step = checkpoints
@@ -1946,35 +1976,52 @@ impl RoutineScheduler {
         } else {
             "routine.completed"
         };
+        let mut completed_payload = json!({
+            "routine_id": routine.routine_id,
+            "routine_name": routine.name,
+            "space_id": routine.space_id,
+            "origin_chat_id": routine.origin_chat_id,
+            "occurrence_id": occurrence_id,
+            "finished_at": finished_at,
+            "notify": true,
+            "priority": routine.priority,
+            "max_stored_runs": routine.max_stored_runs,
+            "run_count": routine.run_count + 1,
+            "outcome_kind": if is_outcome_error { "error" } else if is_noop { "noop" } else { "action" },
+            "matched_rule": matched_rule,
+            "one_shot_disabled": one_shot_disabled,
+            "output_preview": clean_preview,
+            "error": if is_outcome_error { Some(clean_preview.clone()) } else { None },
+        });
+        // Part A #6: Avoid duplicating identical text in both `output_preview` and `raw_output`.
+        if !raw_preview.trim().is_empty() && raw_preview.trim() != clean_preview.trim() {
+            completed_payload["raw_output"] = json!(raw_preview);
+        }
         let ev_seq = self
             .db
             .append_event(
                 event_kind,
                 Some(occurrence_id.to_string()),
                 routine.origin_chat_id.clone(),
-                json!({
-                    "routine_id": routine.routine_id,
-                    "routine_name": routine.name,
-                    "space_id": routine.space_id,
-                    "origin_chat_id": routine.origin_chat_id,
-                    "occurrence_id": occurrence_id,
-                    "finished_at": finished_at,
-                    "notify": true,
-                    "priority": routine.priority,
-                    "max_stored_runs": routine.max_stored_runs,
-                    "run_count": routine.run_count + 1,
-                    "outcome_kind": if is_outcome_error { "error" } else if is_noop { "noop" } else { "action" },
-                    "matched_rule": matched_rule,
-                    "one_shot_disabled": one_shot_disabled,
-                    "output_preview": clean_preview,
-                    "raw_output": raw_preview,
-                    "error": if is_outcome_error { Some(clean_preview.clone()) } else { None },
-                })
-                .to_string(),
+                completed_payload.to_string(),
             )
             .await
             .map(|row| row.seq.max(0) as u64)
             .unwrap_or(0);
+
+        // Part B #1: Always-on 24/7 headless agent runtime (`wake_agent` | `spawn_thread` | `send_to_thread`).
+        if is_action {
+            if let Ok(Some(agent_cfg)) = self
+                .db
+                .get_routine_agent_config(routine.routine_id.clone())
+                .await
+            {
+                if agent_cfg.is_agent_action() {
+                    self.maybe_wake_headless_agent(routine, occurrence_id, &agent_cfg, &prev_output, finished_at)
+                        .await;
+                }
+            }
+        }
 
         let deep_link = Self::build_chat_deep_link(
             Some(routine.space_id.as_str()),
@@ -2013,6 +2060,289 @@ impl RoutineScheduler {
         Ok(StepExecutionOutcome::Completed {
             final_output: prev_output,
         })
+    }
+
+    async fn maybe_wake_headless_agent(
+        &self,
+        routine: &RoutineRow,
+        occurrence_id: &str,
+        cfg: &crate::db::RoutineAgentConfig,
+        event_payload: &str,
+        now_ms: i64,
+    ) {
+        let Some(runner) = self.turn_runner.get().cloned() else {
+            return;
+        };
+        let autonomy = crate::autonomy::load_autonomy_config(&self.db).await;
+        if !autonomy.full_autonomy && autonomy.routine_agent_policy == "readonly" {
+            let _ = self
+                .db
+                .append_event(
+                    "routine.guardrail_blocked",
+                    Some(occurrence_id.to_string()),
+                    routine.origin_chat_id.clone(),
+                    json!({
+                        "routine_id": routine.routine_id,
+                        "reason": "routine_agent_policy_readonly",
+                    })
+                    .to_string(),
+                )
+                .await;
+            return;
+        }
+        // Guardrail 1: allowed_senders allowlist.
+        if let Err(reason) = crate::autonomy::check_allowed_senders(&cfg.allowed_senders, event_payload) {
+            let _ = self
+                .db
+                .append_event(
+                    "routine.guardrail_blocked",
+                    Some(occurrence_id.to_string()),
+                    routine.origin_chat_id.clone(),
+                    json!({
+                        "routine_id": routine.routine_id,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                )
+                .await;
+            return;
+        }
+        // Guardrail 2: max_turns_per_hour rate cap.
+        let max_per_hr = cfg.max_turns_per_hour.clamp(1, 240);
+        let recent_count = self
+            .db
+            .count_routine_agent_turns_since(routine.routine_id.clone(), now_ms - 3_600_000)
+            .await
+            .unwrap_or(0);
+        if recent_count >= max_per_hr {
+            let _ = self
+                .db
+                .append_event(
+                    "routine.rate_limited",
+                    Some(occurrence_id.to_string()),
+                    routine.origin_chat_id.clone(),
+                    json!({
+                        "routine_id": routine.routine_id,
+                        "recent_turns_1h": recent_count,
+                        "max_turns_per_hour": max_per_hr,
+                    })
+                    .to_string(),
+                )
+                .await;
+            return;
+        }
+        // Resolve LLM provider profile.
+        let Some(profile) = crate::autonomy::load_default_llm_profile(&self.db).await else {
+            let _ = self
+                .db
+                .append_event(
+                    "routine.agent_skipped",
+                    Some(occurrence_id.to_string()),
+                    routine.origin_chat_id.clone(),
+                    json!({
+                        "routine_id": routine.routine_id,
+                        "reason": "missing_default_llm_profile",
+                    })
+                    .to_string(),
+                )
+                .await;
+            return;
+        };
+        let action_mode = cfg.action_mode.trim().to_ascii_lowercase();
+        let target_spec = cfg
+            .target_thread
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if action_mode == "spawn_thread" {
+                    "new"
+                } else {
+                    routine.origin_chat_id.as_deref().unwrap_or("main")
+                }
+            });
+        let chat_id = if target_spec.eq_ignore_ascii_case("new") || action_mode == "spawn_thread" {
+            let new_chat_id = format!("chat_rt_{:x}_{}", now_ms, random_hex(4));
+            let _ = self
+                .db
+                .upsert_synced_thread(crate::db::SyncedThreadRow {
+                    chat_id: new_chat_id.clone(),
+                    space_id: routine.space_id.clone(),
+                    title: format!("{} · {}", routine.name, occurrence_id.chars().take(12).collect::<String>()),
+                    is_main: false,
+                    kind: "thread".to_string(),
+                    parent_chat_id: routine.origin_chat_id.clone(),
+                    model_id: cfg.model.clone().or_else(|| Some(profile.model_id.clone())),
+                    provider: profile.provider_label.clone(),
+                    effort: cfg.effort.clone().or_else(|| profile.default_effort.clone()),
+                    system_prompt: cfg.system_prompt.clone(),
+                    temperature: None,
+                    archived: false,
+                    pinned: false,
+                    deleted: false,
+                    updated_at: now_ms,
+                    sync_cursor: 0,
+                })
+                .await;
+            new_chat_id
+        } else {
+            crate::domain_store::resolve_thread_target(&self.db, &routine.space_id, target_spec)
+                .await
+                .unwrap_or_else(|_| target_spec.to_string())
+        };
+
+        let turn_id = format!("turn_auto_{:x}_{}", now_ms, random_hex(4));
+        let trigger_msg_id = format!("msg_trig_{:x}_{}", now_ms, random_hex(4));
+        let assistant_msg_id = format!("msg_asst_{:x}_{}", now_ms, random_hex(4));
+        let user_text = format!(
+            "[Autonomous Routine Trigger: {} ({})]\n{}",
+            routine.name,
+            routine.routine_id,
+            event_payload.chars().take(8_000).collect::<String>()
+        );
+        let _ = self
+            .db
+            .upsert_chat_sync_event(crate::db::ChatSyncEventRow {
+                cursor: 0,
+                space_id: routine.space_id.clone(),
+                chat_id: chat_id.clone(),
+                message_id: trigger_msg_id.clone(),
+                client_msg_id: Some(format!("routine-trigger:{occurrence_id}")),
+                role: "user".to_string(),
+                text: user_text.clone(),
+                state: "complete".to_string(),
+                parent_id: None,
+                model_id: cfg.model.clone().or_else(|| Some(profile.model_id.clone())),
+                provider_label: profile.provider_label.clone(),
+                turn_id: Some(turn_id.clone()),
+                created_at: now_ms,
+                updated_at: now_ms,
+                usage_json: None,
+                steps: None,
+                tool_events_json: None,
+                paused_reason: None,
+                can_continue: false,
+            })
+            .await;
+
+        let profile_mode = cfg
+            .agent_autonomy_profile
+            .as_deref()
+            .unwrap_or("full")
+            .trim()
+            .to_ascii_lowercase();
+        let policy_val = if profile_mode == "full" || autonomy.full_autonomy {
+            json!({
+                "browser": "full",
+                "exec": "full",
+                "scriptRun": "full",
+                "scriptPatch": "full",
+                "webhook": "full",
+                "routineAutonomy": true,
+            })
+        } else {
+            json!({
+                "browser": autonomy.browser_commit_policy,
+                "exec": autonomy.exec_policy,
+                "scriptRun": autonomy.script_run_policy,
+                "scriptPatch": autonomy.script_patch_policy,
+                "webhook": autonomy.webhook_policy,
+                "routineAutonomy": true,
+            })
+        };
+        let allowed_tools_opt = if cfg.allowed_tools.is_empty() {
+            None
+        } else {
+            Some(cfg.allowed_tools.as_slice())
+        };
+        let tools = crate::domain_store::default_headless_tool_specs(allowed_tools_opt);
+        let sys_prompt = cfg
+            .system_prompt
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "You are Kira running 24/7 autonomously on oblien for routine '{}'. Complete the triggered event using your in-daemon tools cleanly and concisely.",
+                    routine.name
+                )
+            });
+
+        let req = crate::turn_runner::TurnStartRequest {
+            turn_id: turn_id.clone(),
+            space_id: routine.space_id.clone(),
+            chat_id: chat_id.clone(),
+            trigger_msg_id: Some(trigger_msg_id),
+            assistant_msg_id,
+            chat_title: Some(routine.name.clone()),
+            dialect: profile.dialect,
+            base_url: profile.base_url,
+            model_id: cfg.model.clone().unwrap_or(profile.model_id),
+            provider_label: profile.provider_label,
+            provider_key: profile.provider_key,
+            system_prompt: sys_prompt,
+            messages: vec![crate::turn_runner::TurnInputMessage {
+                role: "user".to_string(),
+                text: user_text,
+            }],
+            tools,
+            max_steps: 32,
+            thinking_effort: cfg.effort.clone().or(profile.default_effort),
+            ephemeral: false,
+            notify_policy: "every_turn".to_string(),
+            notify_threshold_secs: 0,
+            phone_connected: false,
+            browser_autonomy: if profile_mode == "full" || autonomy.full_autonomy {
+                "full".to_string()
+            } else {
+                autonomy.browser_commit_policy.clone()
+            },
+            approval_policy: Some(policy_val),
+            client_created_at_ms: Some(now_ms),
+            headless: true,
+            spawn_depth: 0,
+            max_thread_spawn_depth: cfg.max_thread_spawn_depth.clamp(0, 6) as u32,
+            allowed_tools: cfg.allowed_tools.clone(),
+            routine_id: Some(routine.routine_id.clone()),
+        };
+
+        let _ = self
+            .db
+            .record_routine_agent_turn(routine.routine_id.clone(), turn_id.clone(), now_ms)
+            .await;
+        match runner.start_turn(req).await {
+            Ok(_) => {
+                let _ = self
+                    .db
+                    .append_event(
+                        "routine.agent_woken",
+                        Some(occurrence_id.to_string()),
+                        Some(chat_id),
+                        json!({
+                            "routine_id": routine.routine_id,
+                            "turn_id": turn_id,
+                            "action_mode": cfg.action_mode,
+                        })
+                        .to_string(),
+                    )
+                    .await;
+            }
+            Err((_, code, msg)) => {
+                let _ = self
+                    .db
+                    .append_event(
+                        "routine.agent_failed",
+                        Some(occurrence_id.to_string()),
+                        Some(chat_id),
+                        json!({
+                            "routine_id": routine.routine_id,
+                            "error_code": code,
+                            "message": msg,
+                        })
+                        .to_string(),
+                    )
+                    .await;
+            }
+        }
     }
 
     pub async fn dispatch_event_push(&self, ev: DaemonPushEvent) -> PushDispatchSummary {

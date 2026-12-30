@@ -491,6 +491,8 @@ async fn run_outbound_relay_session(state: Arc<AppState>, ws_url: &str) -> Resul
                     }
                 }
                 _ = ping_interval.tick() => {
+                    // P2-2: Send both protocol-level WebSocket Ping and JSON keepalive to prevent edge TCP/TLS resets.
+                    let _ = write.send(ClientWsMsg::Ping(Vec::new().into())).await;
                     let ping = json!({ "type": "ping" }).to_string();
                     if write.send(ClientWsMsg::Text(ping.into())).await.is_err() {
                         break;
@@ -538,6 +540,53 @@ async fn run_outbound_relay_session(state: Arc<AppState>, ws_url: &str) -> Resul
                 let Ok(val) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                if val.get("type").and_then(Value::as_str) == Some("trigger_req") {
+                    let req_id = val.get("reqId").and_then(Value::as_str).unwrap_or("").to_string();
+                    let trigger_id = val.get("triggerId").and_then(Value::as_str).unwrap_or("").to_string();
+                    let body_str = val.get("body").and_then(Value::as_str).unwrap_or("{}").to_string();
+                    let auth_hdr = val.get("authorization").and_then(Value::as_str).map(ToString::to_string);
+                    let sig_hdr = val.get("signature").and_then(Value::as_str).map(ToString::to_string);
+                    if !req_id.is_empty() && !trigger_id.is_empty() {
+                        let router = shared_router.clone();
+                        let reply_tx = tx.clone();
+                        let node_id = state.identity.node_id.clone();
+                        tokio::spawn(async move {
+                            let mut builder = Request::builder()
+                                .method(Method::POST)
+                                .uri(format!("/v1/triggers/{trigger_id}"))
+                                .header("content-type", "application/json");
+                            if let Some(a) = auth_hdr {
+                                builder = builder.header("authorization", a);
+                            }
+                            if let Some(s) = sig_hdr {
+                                builder = builder.header("x-kira-signature", s);
+                            }
+                            let (status, resp_body) = match builder.body(Body::from(body_str)) {
+                                Ok(http_req) => match router.oneshot(http_req).await {
+                                    Ok(resp) => {
+                                        let code = resp.status().as_u16();
+                                        let b = to_bytes(resp.into_body(), 256 * 1024)
+                                            .await
+                                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                                            .unwrap_or_default();
+                                        (code, b)
+                                    }
+                                    Err(e) => (500u16, json!({ "error": e.to_string() }).to_string()),
+                                },
+                                Err(e) => (400u16, json!({ "error": e.to_string() }).to_string()),
+                            };
+                            let frame = json!({
+                                "type": "trigger_resp",
+                                "reqId": req_id,
+                                "nodeId": node_id,
+                                "status": status,
+                                "body": resp_body,
+                            });
+                            let _ = reply_tx.send(frame.to_string()).await;
+                        });
+                    }
+                    continue;
+                }
                 if val.get("type").and_then(Value::as_str) == Some("relay_req") {
                     if let Ok(env) = serde_json::from_value::<RelayClientEnvelope>(val) {
                         match dispatch_sem.clone().try_acquire_owned() {
