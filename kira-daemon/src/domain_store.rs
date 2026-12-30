@@ -130,7 +130,15 @@ pub async fn execute_domain_tool(
     tool_name: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let space_id = str_arg(args, &["space_id", "spaceId"]).unwrap_or(default_space_id);
+    // P1-10: Derive space ownership strictly from authenticated context; reject cross-space overrides.
+    if let Some(requested_space) = str_arg(args, &["space_id", "spaceId"]) {
+        if !default_space_id.is_empty() && requested_space != default_space_id {
+            return Err(format!(
+                "cross-space access denied: requested space '{requested_space}' does not match authenticated space '{default_space_id}'"
+            ));
+        }
+    }
+    let space_id = default_space_id;
     let now = now_unix_millis();
 
     match tool_name {
@@ -201,6 +209,13 @@ pub async fn execute_domain_tool(
                 .ok_or_else(|| "kira_thread_inspect requires chat_id or target".to_string())?;
             let resolved_id = resolve_thread_target(db, space_id, target).await?;
             let thread = db.get_synced_thread(resolved_id.clone()).await.map_err(|e| e.to_string())?;
+            if let Some(ref t) = thread {
+                if t.space_id != space_id || t.deleted {
+                    return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
+                }
+            } else {
+                return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
+            }
             let limit = i64_arg(args, &["limit", "max_messages"]).unwrap_or(20).clamp(1, 100);
             let messages = db
                 .list_chat_sync_events_for_chat(resolved_id.clone(), limit)
@@ -231,9 +246,8 @@ pub async fn execute_domain_tool(
         }
         "kira_thread_spawn" => {
             let title = str_arg(args, &["title", "name"]).unwrap_or("Autonomous Thread").to_string();
-            let chat_id = str_arg(args, &["chat_id", "chatId"])
-                .map(ToString::to_string)
-                .unwrap_or_else(|| new_id("chat"));
+            // P1-10: Always mint chat_id server-side and never allow spawning a second `is_main` thread.
+            let chat_id = new_id("chat");
             let parent_chat_id = str_arg(args, &["parent_chat_id", "parentChatId"])
                 .map(ToString::to_string)
                 .or_else(|| caller_chat_id.map(ToString::to_string));
@@ -242,13 +256,12 @@ pub async fn execute_domain_tool(
             let effort = normalize_effort(str_arg(args, &["effort", "thinking_effort", "thinkingEffort"]));
             let system_prompt = str_arg(args, &["system_prompt", "systemPrompt"]).map(ToString::to_string);
             let temperature = f64_arg(args, &["temperature", "temp"]);
-            let is_main = bool_arg(args, &["is_main", "isMain"]).unwrap_or(false);
             let row = SyncedThreadRow {
                 chat_id: chat_id.clone(),
                 space_id: space_id.to_string(),
                 title: title.clone(),
-                is_main,
-                kind: if is_main { "main".to_string() } else { "thread".to_string() },
+                is_main: false,
+                kind: "thread".to_string(),
                 parent_chat_id,
                 model_id,
                 provider,
@@ -352,6 +365,9 @@ pub async fn execute_domain_tool(
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("thread '{resolved_id}' not found"))?;
+            if row.space_id != space_id || row.deleted {
+                return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
+            }
             if let Some(title) = str_arg(args, &["title", "name"]) {
                 row.title = title.to_string();
             }
@@ -390,6 +406,9 @@ pub async fn execute_domain_tool(
                 .ok_or_else(|| "kira_thread_delete requires chat_id".to_string())?;
             let resolved_id = resolve_thread_target(db, space_id, target).await?;
             if let Some(mut row) = db.get_synced_thread(resolved_id.clone()).await.map_err(|e| e.to_string())? {
+                if row.space_id != space_id || row.deleted {
+                    return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
+                }
                 if row.is_main {
                     return Err("cannot delete the main thread".to_string());
                 }
@@ -933,10 +952,24 @@ pub fn default_headless_tool_specs(allowed_tools: Option<&[String]>) -> Vec<crat
         ("calendar_delete", "Delete a Calendar event and queue OS Calendar sync.", json!({"type":"object","properties":{"event_id":{"type":"string"}}})),
         ("tool_batch", "Execute multiple read-only or sequential tools in one step.", json!({"type":"object","properties":{"calls":{"type":"array","items":{"type":"object"}},"mode":{"type":"string"}}})),
     ];
+    // P0-2: Require explicit `allowed_tools` authorization for consequential headless tools
+    // (shell exec, script run/patch, routine mutations, outbound webhooks, thread orchestration).
+    const CONSEQUENTIAL_HEADLESS_TOOLS: &[&str] = &[
+        "daemon_workspace_exec",
+        "kira_script_patch",
+        "kira_script_run",
+        "daemon_routine_update",
+        "webhook_call",
+        "kira_thread_spawn",
+        "kira_thread_send",
+        "kira_thread_ask",
+        "kira_thread_update",
+        "kira_thread_delete",
+    ];
     all.into_iter()
         .filter(|(name, _, _)| match allowed_tools {
-            None => true,
-            Some(list) if list.is_empty() => true,
+            None => !CONSEQUENTIAL_HEADLESS_TOOLS.contains(name),
+            Some(list) if list.is_empty() => !CONSEQUENTIAL_HEADLESS_TOOLS.contains(name),
             Some(list) => list.iter().any(|a| a.eq_ignore_ascii_case(name) || a == "*"),
         })
         .map(|(name, desc, schema)| crate::turn_runner::TurnToolSpec {

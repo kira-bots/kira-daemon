@@ -589,7 +589,7 @@ export class DaemonRelayRoom {
           daemonWs,
           reqId,
           triggerId,
-          bodyResult.text || "{}",
+          bodyResult.text,
           authorization,
           signature,
           timeoutMs,

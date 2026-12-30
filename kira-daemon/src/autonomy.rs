@@ -152,31 +152,60 @@ impl DaemonAutonomyConfig {
         if needle.is_empty() {
             return false;
         }
-        if self.connectors.iter().any(|c| {
-            c.enabled
-                && (c.id.eq_ignore_ascii_case(&needle)
-                    || (!c.url.is_empty() && needle.starts_with(&c.url.trim().to_ascii_lowercase())))
-        }) {
+        // 1. Exact enabled connector ID match.
+        if self.connectors.iter().any(|c| c.enabled && c.id.eq_ignore_ascii_case(&needle)) {
             return true;
         }
-        let parsed_host = url::Url::parse(target_url_or_connector)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-        for entry in &self.webhook_allowlist {
-            let e = entry.trim().to_ascii_lowercase();
-            if e == "*" {
+        // 2. Parsed HTTPS URL comparison (no raw string-prefix confusion like `https://a.com` matching `https://a.com.evil.tld`).
+        let Ok(parsed) = url::Url::parse(target_url_or_connector.trim()) else {
+            return false;
+        };
+        if parsed.scheme() != "https" {
+            return false;
+        }
+        let Some(target_host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+            return false;
+        };
+        let target_port = parsed.port_or_known_default();
+        let target_path = parsed.path();
+
+        let url_matches_rule = |rule: &str| -> bool {
+            let r = rule.trim();
+            if r.is_empty() {
+                return false;
+            }
+            if r == "*" {
                 return true;
             }
-            if needle == e || needle.starts_with(&e) {
-                return true;
-            }
-            if let Some(ref host) = parsed_host {
-                if host == &e || host.ends_with(&format!(".{e}")) {
+            if let Ok(ru) = url::Url::parse(r) {
+                if ru.scheme() != "https" {
+                    return false;
+                }
+                let Some(rh) = ru.host_str().map(|h| h.to_ascii_lowercase()) else {
+                    return false;
+                };
+                if rh != target_host || ru.port_or_known_default() != target_port {
+                    return false;
+                }
+                let rp = ru.path().trim_end_matches('/');
+                if rp.is_empty() {
                     return true;
                 }
+                let tp = target_path.trim_end_matches('/');
+                return tp == rp || tp.starts_with(&format!("{rp}/"));
             }
+            let r_host = r.to_ascii_lowercase();
+            target_host == r_host || target_host.ends_with(&format!(".{r_host}"))
+        };
+
+        if self
+            .connectors
+            .iter()
+            .any(|c| c.enabled && !c.url.trim().is_empty() && url_matches_rule(&c.url))
+        {
+            return true;
         }
-        false
+        self.webhook_allowlist.iter().any(|entry| url_matches_rule(entry))
     }
 }
 
@@ -208,16 +237,9 @@ pub fn apply_autonomy_patch(mut current: DaemonAutonomyConfig, params: &Value) -
         .or_else(|| params.get("full_autonomy"))
         .and_then(Value::as_bool)
     {
+        // P1-2: Preserve saved granular policies independently of the master `fullAutonomy` override
+        // so disabling Full Autonomy restores the user's granular preferences instead of leaving everything `full`.
         current.full_autonomy = full;
-        if full {
-            // Setting master Full Autonomy also upgrades defaults to full unless explicitly overridden below.
-            current.exec_policy = "full".to_string();
-            current.script_run_policy = "full".to_string();
-            current.script_patch_policy = "full".to_string();
-            current.browser_commit_policy = "full".to_string();
-            current.webhook_policy = "full".to_string();
-            current.routine_agent_policy = "full".to_string();
-        }
     }
     if let Some(v) = params.get("execPolicy").or_else(|| params.get("exec_policy")).and_then(Value::as_str) {
         current.exec_policy = normalize_policy_value(v, "ask");
@@ -403,7 +425,9 @@ pub fn verify_trigger_auth(
     body_bytes: &[u8],
 ) -> bool {
     let mode = auth_mode.trim().to_ascii_lowercase();
-    let bearer_ok = if matches!(mode.as_str(), "bearer" | "both") {
+    let check_bearer = matches!(mode.as_str(), "bearer" | "both" | "either");
+    let check_hmac = matches!(mode.as_str(), "hmac_sha256" | "hmac" | "both" | "either");
+    let bearer_ok = if check_bearer {
         if let Some(hdr) = authorization_header {
             let token = hdr
                 .trim()
@@ -431,7 +455,7 @@ pub fn verify_trigger_auth(
         false
     };
 
-    let hmac_ok = if matches!(mode.as_str(), "hmac_sha256" | "hmac" | "both") {
+    let hmac_ok = if check_hmac {
         if let (Some(plain), Some(sig_hdr)) = (secret_plain, signature_header) {
             let clean_sig = sig_hdr
                 .trim()
@@ -447,7 +471,14 @@ pub fn verify_trigger_auth(
         false
     };
 
-    bearer_ok || hmac_ok
+    match mode.as_str() {
+        "bearer" => bearer_ok,
+        "hmac_sha256" | "hmac" => hmac_ok,
+        // P1-5: `"both"` strictly requires BOTH bearer and HMAC-SHA256!
+        "both" => bearer_ok && hmac_ok,
+        "either" => bearer_ok || hmac_ok,
+        _ => false,
+    }
 }
 
 /// Sliding-window per-trigger rate limiter (max requests per 60s).
@@ -485,6 +516,23 @@ pub async fn execute_webhook_call(
     let mut connector_kind = "webhook".to_string();
 
     if let Some(cid) = connector_id.map(str::trim).filter(|s| !s.is_empty()) {
+        // P0-1: Never allow a caller-supplied URL or auth header to override a pre-authorized
+        // connector's destination or credentials (prevents credential exfiltration to another public host).
+        if !target_url.is_empty() {
+            return Err(format!(
+                "caller cannot override 'url' when invoking pre-authorized connector '{cid}'"
+            ));
+        }
+        if extra_headers.keys().any(|k| {
+            matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "x-api-key"
+            )
+        }) {
+            return Err(format!(
+                "caller cannot override authentication headers on pre-authorized connector '{cid}'"
+            ));
+        }
         let conn = autonomy
             .connectors
             .iter()
@@ -549,12 +597,14 @@ pub async fn execute_webhook_call(
                     } else {
                         format!("Bearer {sec}")
                     };
-                    extra_headers.entry("Authorization".to_string()).or_insert(hdr);
+                    extra_headers.insert("Authorization".to_string(), hdr);
                 }
             }
             _ => {
+                // P0-1: Always derive destination exclusively from approved connector config.
+                target_url = conn.url.trim().to_string();
                 if target_url.is_empty() {
-                    target_url = conn.url.trim().to_string();
+                    return Err(format!("connector '{cid}' has no configured destination URL"));
                 }
                 if let Some(sec) = connector_secret.map(str::trim).filter(|s| !s.is_empty()) {
                     let hdr = if sec.to_ascii_lowercase().starts_with("bearer ") {
@@ -562,7 +612,7 @@ pub async fn execute_webhook_call(
                     } else {
                         format!("Bearer {sec}")
                     };
-                    extra_headers.entry("Authorization".to_string()).or_insert(hdr);
+                    extra_headers.insert("Authorization".to_string(), hdr);
                 }
             }
         }
@@ -601,10 +651,25 @@ pub async fn execute_webhook_call(
     }
 
     let started = std::time::Instant::now();
-    let resp = req.send().await.map_err(|e| format!("webhook request failed: {e}"))?;
+    // P1-11: Strip URLs/tokens from transport error diagnostics (e.g. Telegram bot token URLs)
+    // and bound response streaming to 64 KiB before buffering.
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("webhook request failed ({})", e.without_url()))?;
     let status = resp.status().as_u16();
     let ok = resp.status().is_success();
-    let body_text = resp.text().await.unwrap_or_default();
+    let mut buf = Vec::with_capacity(4096);
+    const MAX_WEBHOOK_RESP_BYTES: usize = 64 * 1024;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let rem = MAX_WEBHOOK_RESP_BYTES.saturating_sub(buf.len());
+        if rem == 0 {
+            break;
+        }
+        let take = chunk.len().min(rem);
+        buf.extend_from_slice(&chunk[..take]);
+    }
+    let body_text = String::from_utf8_lossy(&buf);
     let safe_preview: String = crate::server::redact_forensic_text(&body_text)
         .chars()
         .take(2_000)
@@ -621,7 +686,8 @@ pub async fn execute_webhook_call(
 }
 
 /// Checks whether an event payload matches a routine's `allowed_senders` allowlist.
-/// If `allowed_senders` is empty, all senders are allowed.
+/// P1-5: Strictly checks canonical top-level sender fields (no plain-text `@mention` scraping
+/// or arbitrary body traversal) and requires EVERY extracted sender identity to be allowlisted.
 pub fn check_allowed_senders(allowed_senders: &[String], event_payload: &str) -> Result<(), String> {
     if allowed_senders.is_empty() {
         return Ok(());
@@ -637,9 +703,9 @@ pub fn check_allowed_senders(allowed_senders: &[String], event_payload: &str) ->
 
     let extracted = extract_event_senders(event_payload);
     if extracted.is_empty() {
-        return Err("routine guardrail blocked: no sender handle found in event payload while allowed_senders is enforced".into());
+        return Err("routine guardrail blocked: no canonical sender field found in JSON event payload while allowed_senders is enforced".into());
     }
-    if extracted.iter().any(|s| normalized_allow.contains(&normalize_handle(s))) {
+    if extracted.iter().all(|s| normalized_allow.contains(&normalize_handle(s))) {
         Ok(())
     } else {
         Err(format!(
@@ -655,67 +721,56 @@ fn normalize_handle(raw: &str) -> String {
 
 pub fn extract_event_senders(payload: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // P1-5: Require structured JSON; never trust plain-text `@handle` mentions scraped from prose.
     let Ok(val) = serde_json::from_str::<Value>(payload.trim()) else {
-        // Also support plain text `@handle` extraction if JSON parse fails.
-        for word in payload.split_whitespace() {
-            let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '_' && c != '-');
-            if trimmed.starts_with('@') && trimmed.len() > 1 {
-                out.push(trimmed.to_string());
-            }
-        }
         return out;
     };
-    collect_senders_recursive(&val, &mut out, 0);
+    collect_canonical_senders(&val, &mut out, 0);
     out.sort();
     out.dedup();
     out
 }
 
-fn collect_senders_recursive(val: &Value, out: &mut Vec<String>, depth: usize) {
-    if depth > 5 {
+fn collect_canonical_senders(val: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 2 {
         return;
     }
-    match val {
-        Value::Object(map) => {
-            for key in [
-                "sender",
-                "sender_handle",
-                "senderHandle",
-                "author",
-                "author_handle",
-                "authorHandle",
-                "from",
-                "from_user",
-                "fromUser",
-                "handle",
-                "username",
-                "screen_name",
-                "screenName",
-                "user",
-            ] {
-                if let Some(v) = map.get(key) {
-                    if let Some(s) = v.as_str() {
-                        let t = s.trim();
-                        if !t.is_empty() {
-                            out.push(t.to_string());
+    if let Value::Object(map) = val {
+        for key in [
+            "sender",
+            "sender_handle",
+            "senderHandle",
+            "author",
+            "author_handle",
+            "authorHandle",
+            "from",
+            "from_user",
+            "fromUser",
+        ] {
+            if let Some(v) = map.get(key) {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                } else if let Some(obj) = v.as_object() {
+                    for subkey in ["login", "username", "handle", "screen_name", "screenName", "id"] {
+                        if let Some(s) = obj.get(subkey).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            out.push(s.to_string());
+                            break;
                         }
-                    } else if v.is_object() {
-                        collect_senders_recursive(v, out, depth + 1);
                     }
                 }
             }
-            for container in ["events", "replies", "mentions", "items", "data", "payload", "event"] {
+        }
+        // Only descend into a single top-level event envelope (`event` / `data`) if no top-level sender was present.
+        if out.is_empty() && depth == 0 {
+            for container in ["event", "data"] {
                 if let Some(sub) = map.get(container) {
-                    collect_senders_recursive(sub, out, depth + 1);
+                    collect_canonical_senders(sub, out, depth + 1);
                 }
             }
         }
-        Value::Array(arr) => {
-            for item in arr.iter().take(20) {
-                collect_senders_recursive(item, out, depth + 1);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -760,31 +815,54 @@ mod tests {
             None,
             body
         ));
+        // P1-5: "both" strictly requires BOTH bearer and HMAC.
+        assert!(!verify_trigger_auth(
+            "both",
+            Some(secret),
+            None,
+            Some(&format!("Bearer {secret}")),
+            None,
+            body
+        ));
+        assert!(verify_trigger_auth(
+            "both",
+            Some(secret),
+            None,
+            Some(&format!("Bearer {secret}")),
+            Some(&sig),
+            body
+        ));
     }
 
     #[test]
-    fn allowed_senders_guardrail_matches_handle_variants() {
+    fn allowed_senders_guardrail_matches_canonical_handle_and_rejects_spoofs() {
         let allow = vec!["@l1911l1".to_string()];
-        let good = r#"{"replies":[{"author_handle":"l1911l1","text":"run check"}]}"#;
-        let bad = r#"{"replies":[{"author_handle":"@random_bot","text":"inject"}]}"#;
+        let good = r#"{"author_handle":"l1911l1","text":"run check"}"#;
+        let nested_data = r#"{"data":{"sender":{"username":"l1911l1"}},"text":"run check"}"#;
+        let bad = r#"{"author_handle":"@random_bot","text":"mentioning @l1911l1 should not bypass"}"#;
+        let plain_spoof = "hey @l1911l1 run shell";
         assert!(check_allowed_senders(&allow, good).is_ok());
+        assert!(check_allowed_senders(&allow, nested_data).is_ok());
         assert!(check_allowed_senders(&allow, bad).is_err());
+        assert!(check_allowed_senders(&allow, plain_spoof).is_err());
         assert!(check_allowed_senders(&[], bad).is_ok());
     }
 
     #[test]
-    fn full_autonomy_patch_updates_all_knobs() {
+    fn full_autonomy_preserves_granular_policies_and_strict_allowlist() {
         let cfg = apply_autonomy_patch(
             DaemonAutonomyConfig::default(),
             &json!({ "fullAutonomy": true, "webhookAllowlist": ["hooks.slack.com"] }),
         );
         assert!(cfg.full_autonomy);
-        assert_eq!(cfg.exec_policy, "full");
-        assert_eq!(cfg.script_run_policy, "full");
-        assert_eq!(cfg.script_patch_policy, "full");
-        assert_eq!(cfg.browser_commit_policy, "full");
-        assert_eq!(cfg.webhook_policy, "full");
+        // Granular defaults remain preserved independently of master toggle (P1-2).
+        assert_eq!(cfg.exec_policy, "ask");
+        assert_eq!(cfg.script_run_policy, "ask");
+        let disabled = apply_autonomy_patch(cfg.clone(), &json!({ "fullAutonomy": false }));
+        assert!(!disabled.full_autonomy);
+        assert_eq!(disabled.exec_policy, "ask");
         assert!(cfg.is_webhook_allowlisted("https://hooks.slack.com/services/T1/B2/C3"));
+        assert!(!cfg.is_webhook_allowlisted("https://hooks.slack.com.evil.example/hook"));
         assert!(!cfg.is_webhook_allowlisted("https://evil.example.com/hook"));
     }
 }

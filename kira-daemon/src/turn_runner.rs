@@ -167,6 +167,9 @@ pub struct TurnStartRequest {
     /// True when launched 24/7 headlessly by a routine or inbound webhook trigger with no phone attached.
     #[serde(default)]
     pub headless: bool,
+    /// P0-2: True when the turn starts with untrusted external trigger/event content (forces taint from step 0).
+    #[serde(default)]
+    pub initial_tainted: bool,
     /// Current recursive thread-spawn depth (0 for top-level turns).
     #[serde(default)]
     pub spawn_depth: u32,
@@ -425,7 +428,8 @@ pub struct TurnRunner {
     started_at_secs: i64,
     http: reqwest::Client,
     turns: Arc<RwLock<HashMap<String, Arc<Mutex<LiveTurnState>>>>>,
-    session_chat_policies: Arc<RwLock<HashMap<String, (bool, HashSet<String>)>>>,
+    /// Chat-scoped temporary approvals: `chat_id -> (full_session, allowed_kinds, expires_at_ms)` (P1-1: 30-min TTL).
+    session_chat_policies: Arc<RwLock<HashMap<String, (bool, HashSet<String>, i64)>>>,
     browser_idempotency: Arc<Mutex<HashMap<String, (i64, Value)>>>,
 }
 
@@ -472,6 +476,7 @@ impl TurnRunner {
 
     /// Grants session-scoped auto-approval for a turn or chat (used by the 1-tap
     /// "Always allow for this session/chat" quick-escalation button on approval cards).
+    /// P1-1: Expires automatically after 30 minutes and never overrides workspace `readonly` restrictions.
     pub async fn grant_session_allow(
         &self,
         turn_id: Option<&str>,
@@ -479,15 +484,19 @@ impl TurnRunner {
         effect_kind: Option<&str>,
         full_session: bool,
     ) {
+        let expires_at = now_unix_millis() + 30 * 60 * 1000;
         if let Some(cid) = chat_id.map(str::trim).filter(|s| !s.is_empty()) {
             let mut map = self.session_chat_policies.write().await;
-            let entry = map.entry(cid.to_string()).or_insert_with(|| (false, HashSet::new()));
+            let entry = map
+                .entry(cid.to_string())
+                .or_insert_with(|| (false, HashSet::new(), expires_at));
             if full_session {
                 entry.0 = true;
             }
             if let Some(k) = effect_kind.map(str::trim).filter(|s| !s.is_empty()) {
                 entry.1.insert(k.to_string());
             }
+            entry.2 = expires_at;
         }
         let snapshot: Vec<(String, Arc<Mutex<LiveTurnState>>)> = {
             let map = self.turns.read().await;
@@ -510,6 +519,8 @@ impl TurnRunner {
 
     /// Resolves whether a risky action should auto-execute (`"allow"`), prompt HITL (`"ask"`),
     /// or be denied (`"deny"`), returning `(decision, approval_source)`.
+    /// P0-2 / P1-1 / P1-3: Enforces restrictive workspace `readonly` policy FIRST before any
+    /// session grant or request-level policy, and consistently prompts when category policy is `ask`.
     async fn resolve_action_policy(
         &self,
         req: &TurnStartRequest,
@@ -518,7 +529,37 @@ impl TurnRunner {
         effect_kind: &str,
         is_tainted: bool,
     ) -> (&'static str, &'static str) {
-        // 1. Live turn / chat session-scoped allowlist ("Always allow for this session/chat").
+        let persisted = crate::autonomy::load_autonomy_config(&self.db).await;
+        let persisted_slot = match policy_slot {
+            "exec" => persisted.exec_policy.as_str(),
+            "script_run" => persisted.script_run_policy.as_str(),
+            "script_patch" => persisted.script_patch_policy.as_str(),
+            "browser" => persisted.browser_commit_policy.as_str(),
+            "webhook" => persisted.webhook_policy.as_str(),
+            _ => "ask",
+        };
+        let req_slot = match policy_slot {
+            "exec" => req.policy_str(&["exec", "execPolicy", "exec_policy", "workspace_exec"]).map(|_| req.effective_exec_policy()),
+            "script_run" => req.policy_str(&["scriptRun", "scriptRunPolicy", "script_run_policy", "script_run"]).map(|_| req.effective_script_run_policy()),
+            "script_patch" => req.policy_str(&["scriptPatch", "scriptPatchPolicy", "script_patch_policy", "script_patch"]).map(|_| req.effective_script_patch_policy()),
+            "browser" => if req.approval_policy.is_some() || !req.browser_autonomy.eq_ignore_ascii_case("ask") {
+                Some(req.effective_browser_autonomy())
+            } else {
+                None
+            },
+            "webhook" => req.policy_str(&["webhook", "webhookPolicy", "webhook_policy"]).map(|_| req.effective_webhook_policy()),
+            _ => None,
+        };
+
+        // 1. P0-2 / P1-1: Restrictive `readonly` (persisted workspace OR request-level) ALWAYS wins first!
+        if (!persisted.full_autonomy && persisted_slot == "readonly")
+            || req_slot == Some("readonly")
+            || (req.headless && !persisted.full_autonomy && persisted.routine_agent_policy == "readonly")
+        {
+            return ("deny", "policy_readonly");
+        }
+
+        // 2. Live turn / chat session-scoped allowlist ("Always allow for this session/chat") with 30-min expiry.
         let (sess_full, sess_kind) = {
             let st = live.lock().await;
             (st.session_full_autonomy, st.session_allowed_kinds.contains(effect_kind))
@@ -527,65 +568,36 @@ impl TurnRunner {
             return ("allow", "session_allow");
         }
         {
+            let now_ms = now_unix_millis();
             let map = self.session_chat_policies.read().await;
-            if let Some((chat_full, chat_kinds)) = map.get(&req.chat_id) {
-                if *chat_full || chat_kinds.contains(effect_kind) {
+            if let Some((chat_full, chat_kinds, exp)) = map.get(&req.chat_id) {
+                if *exp > now_ms && (*chat_full || chat_kinds.contains(effect_kind)) {
                     return ("allow", "session_allow");
                 }
             }
         }
 
-        // 2. Persisted daemon autonomy config (1-tap "Full Autonomous Mode" or per-category policy).
-        let persisted = crate::autonomy::load_autonomy_config(&self.db).await;
+        // 3. Persisted workspace master Full Autonomy override.
         if persisted.full_autonomy {
             return ("allow", "policy_full_autonomy");
         }
 
-        let explicit_from_req = req.approval_policy.as_ref().is_some();
-        let effective = match policy_slot {
-            "exec" => {
-                if explicit_from_req && req.policy_str(&["exec", "execPolicy", "exec_policy", "workspace_exec"]).is_some() {
-                    req.effective_exec_policy()
-                } else {
-                    persisted.exec_policy.as_str()
-                }
+        // 4. Persisted category policy vs request policy (request cannot escalate above workspace `ask` on headless turns).
+        let effective = if req.headless {
+            if persisted_slot == "full" || (req.is_routine_autonomy() && persisted.routine_agent_policy == "full" && req_slot == Some("full")) {
+                "full"
+            } else {
+                "ask"
             }
-            "script_run" => {
-                if explicit_from_req && req.policy_str(&["scriptRun", "scriptRunPolicy", "script_run_policy", "script_run"]).is_some() {
-                    req.effective_script_run_policy()
-                } else {
-                    persisted.script_run_policy.as_str()
-                }
+        } else {
+            match (persisted_slot, req_slot) {
+                ("full", Some("ask")) => "ask",
+                ("full", _) => "full",
+                (_, Some("full")) => "full",
+                _ => "ask",
             }
-            "script_patch" => {
-                if explicit_from_req && req.policy_str(&["scriptPatch", "scriptPatchPolicy", "script_patch_policy", "script_patch"]).is_some() {
-                    req.effective_script_patch_policy()
-                } else {
-                    persisted.script_patch_policy.as_str()
-                }
-            }
-            "browser" => {
-                if explicit_from_req
-                    || !req.browser_autonomy.eq_ignore_ascii_case("ask")
-                {
-                    req.effective_browser_autonomy()
-                } else {
-                    persisted.browser_commit_policy.as_str()
-                }
-            }
-            "webhook" => {
-                if explicit_from_req && req.policy_str(&["webhook", "webhookPolicy", "webhook_policy"]).is_some() {
-                    req.effective_webhook_policy()
-                } else {
-                    persisted.webhook_policy.as_str()
-                }
-            }
-            _ => "ask",
         };
 
-        if effective == "readonly" {
-            return ("deny", "policy_readonly");
-        }
         if effective == "full" {
             let source = if req.is_routine_autonomy() {
                 "routine_autonomy"
@@ -594,14 +606,9 @@ impl TurnRunner {
             };
             return ("allow", source);
         }
-        if req.is_routine_autonomy() && persisted.routine_agent_policy == "full" {
-            return ("allow", "routine_autonomy");
-        }
-        // When untainted, non-exec/non-browser actions (e.g. script_patch/script_run/routine_update)
-        // follow existing untainted auto-execution behavior; when tainted or exec/browser in `ask` mode, prompt HITL.
-        if !is_tainted && !matches!(policy_slot, "exec" | "browser" | "webhook") {
-            return ("allow", "policy_full_autonomy");
-        }
+        // P1-3: Under explicit `ask` policy, prompt HITL consistently for exec/browser/webhook/script mutations;
+        // tainted turns always require explicit approval when not in full/session allow mode.
+        let _ = is_tainted;
         ("ask", "user_manual")
     }
 
@@ -817,8 +824,8 @@ impl TurnRunner {
             finished_at: None,
             last_phone_poll_at: if req.phone_connected { now } else { 0 },
             active_pollers: Arc::new(AtomicUsize::new(0)),
-            tainted: false,
-            taint_sources: Vec::new(),
+            tainted: req.initial_tainted,
+            taint_sources: if req.initial_tainted { vec!["untrusted_trigger".to_string()] } else { Vec::new() },
             session_allowed_kinds: HashSet::new(),
             session_full_autonomy: false,
             bridge_timed_out: false,
@@ -830,18 +837,19 @@ impl TurnRunner {
             handle: None,
         }));
 
-        // Atomically reject duplicate running turn_id OR overlapping active turn on the same chat_id (P1-2)
+        // Atomically reject duplicate active turn_id (running OR awaiting_approval, P1-21) OR overlapping active turn on the same chat_id (P1-2)
         // AND hold the brand-new turn's lock until its JoinHandle is installed so concurrent `cancel_turn`
         // can never observe `handle: None`.
         let mut new_state_guard = state_arc.lock().await;
         {
             let mut map = self.turns.write().await;
             if let Some(existing) = map.get(&turn_id) {
-                if existing.lock().await.status == "running" {
+                let st_status = existing.lock().await.status.clone();
+                if st_status == "running" || st_status == "awaiting_approval" {
                     return Err((
                         axum::http::StatusCode::CONFLICT,
                         "turn_already_running",
-                        format!("turnId '{}' is already running", req.turn_id),
+                        format!("turnId '{}' is already active ({st_status})", req.turn_id),
                     ));
                 }
             }
@@ -951,7 +959,10 @@ impl TurnRunner {
                 let maybe_rx = {
                     let mut st = live_arc.lock().await;
                     st.last_phone_poll_at = now_unix_millis();
-                    if st.status == "running" && st.next_delta_seq <= after_delta_seq {
+                    // P1-23: Long-poll BOTH `running` AND `awaiting_approval` so waiting for user
+                    // HITL approval never triggers a tight HTTP polling storm!
+                    let is_active = st.status == "running" || st.status == "awaiting_approval";
+                    if is_active && st.next_delta_seq <= after_delta_seq {
                         Some(st.seq_tx.subscribe())
                     } else {
                         None
@@ -1008,6 +1019,11 @@ impl TurnRunner {
 
             let mut st = live_arc.lock().await;
             st.last_phone_poll_at = now_unix_millis();
+            // P1-24: Detect delta ring-buffer eviction gaps so clients never silently lose text/tool events!
+            let earliest_buffered_seq = st.deltas.first().map(|d| d.seq).unwrap_or(st.next_delta_seq);
+            let cursor_gap = after_delta_seq > 0
+                && st.next_delta_seq > after_delta_seq
+                && earliest_buffered_seq > after_delta_seq + 1;
             let deltas: Vec<TurnDeltaItem> = st
                 .deltas
                 .iter()
@@ -1016,7 +1032,7 @@ impl TurnRunner {
                 .collect();
             let finished = st.status != "running" && st.status != "awaiting_approval";
             let elapsed_ms = (st.finished_at.unwrap_or_else(now_unix_millis) - st.started_at).max(0);
-            let omit_cumulative = deltas_only && after_delta_seq > 0 && !finished;
+            let omit_cumulative = deltas_only && after_delta_seq > 0 && !finished && !cursor_gap;
             let mut resp = json!({
                 "turnId": turn_id,
                 "status": st.status,
@@ -1033,6 +1049,7 @@ impl TurnRunner {
                 "canContinue": st.can_continue,
                 "elapsedMs": elapsed_ms,
                 "deltasOnly": omit_cumulative,
+                "snapshotReset": cursor_gap,
             });
             if !omit_cumulative {
                 resp["replyText"] = json!(st.reply_text);
@@ -1327,6 +1344,16 @@ impl TurnRunner {
                         st.usage.output_tokens += out.usage.output_tokens;
                         st.usage.cached_tokens += out.usage.cached_tokens;
                         st.usage.reasoning_tokens += out.usage.reasoning_tokens;
+                    }
+
+                    // P1-12: Evaluate content-filter / blocked stop BEFORE dispatching any tool calls!
+                    let is_hard_filter_step = is_content_filter_stop(
+                        out.finish_reason.as_deref(),
+                        out.block_reason.as_deref(),
+                    );
+                    if is_hard_filter_step && !out.tool_calls.is_empty() {
+                        paused_reason = Some("content_filtered".to_string());
+                        break;
                     }
 
                     if out.tool_calls.is_empty() {
@@ -1965,7 +1992,17 @@ impl TurnRunner {
             crate::crypto::random_hex(3)
         );
         let now_ms = now_unix_millis();
-        let _ = self
+        // P1-25: Register approval waiter BEFORE persisting `effect.pending_approval` so a fast
+        // settlement on another task can NEVER race ahead of waiter registration!
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = live.lock().await;
+            st.pending_approval_id = Some(effect_id.clone());
+            st.pending_approval_rxs
+                .insert(call_id.to_string(), (effect_id.clone(), rx));
+            st.approval_waiters.insert(effect_id.clone(), tx);
+        }
+        if let Err(e) = self
             .db
             .create_effect(crate::db::DaemonEffectRow {
                 effect_id: effect_id.clone(),
@@ -1982,15 +2019,21 @@ impl TurnRunner {
                 created_at: now_ms,
                 updated_at: now_ms,
             })
-            .await;
-
-        let (tx, rx) = oneshot::channel();
+            .await
         {
             let mut st = live.lock().await;
-            st.pending_approval_id = Some(effect_id.clone());
-            st.pending_approval_rxs
-                .insert(call_id.to_string(), (effect_id.clone(), rx));
-            st.approval_waiters.insert(effect_id.clone(), tx);
+            st.approval_waiters.remove(&effect_id);
+            st.pending_approval_rxs.remove(call_id);
+            if st.pending_approval_id.as_deref() == Some(effect_id.as_str()) {
+                st.pending_approval_id = None;
+            }
+            return ExecutedToolOutput::err(
+                json!({ "status": "error", "ok": false, "error": "effect_persist_failed", "message": e.to_string() }).to_string(),
+            );
+        }
+
+        {
+            let mut st = live.lock().await;
             let mut delta = TurnDeltaItem::new("approval_required");
             delta.text = Some(prompt_text.clone());
             delta.tool_name = Some(tool_name.to_string());
@@ -2204,14 +2247,22 @@ impl TurnRunner {
                     .call_tool(server_id, remote_tool, args.clone(), None)
                     .await
                 {
-                    Ok(v) => ExecutedToolOutput {
-                        result_json: serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()),
-                        is_err: false,
-                        partial_failure: false,
-                        tainted: true,
-                        approval_timed_out: false,
-                        browser_meta: None,
-                    },
+                    Ok(v) => {
+                        // P1-20: Propagate MCP `isError` / `is_error` cleanly instead of marking failures as ok!
+                        let mcp_err = v
+                            .get("isError")
+                            .or_else(|| v.get("is_error"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        ExecutedToolOutput {
+                            result_json: serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()),
+                            is_err: mcp_err,
+                            partial_failure: false,
+                            tainted: true,
+                            approval_timed_out: false,
+                            browser_meta: None,
+                        }
+                    }
                     Err(e) => ExecutedToolOutput {
                         result_json: json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
                         is_err: true,
@@ -2323,18 +2374,27 @@ impl TurnRunner {
                 }
             }
             let secret_plain = if let Some(cid) = connector_id {
-                if let Some(conn) = autonomy_cfg.connectors.iter().find(|c| c.id.eq_ignore_ascii_case(cid)) {
+                if let Some(conn) = autonomy_cfg.connectors.iter().find(|c| c.enabled && c.id.eq_ignore_ascii_case(cid)) {
                     if let Some(ref gid) = conn.secret_grant_id {
+                        // P0-1: Validate grant is active (not revoked, not expired) and scoped to connector/webhook!
+                        let now_s = now_unix_secs();
                         self.db
                             .get_vault_grant(gid.clone())
                             .await
                             .ok()
                             .flatten()
                             .and_then(|g| {
-                                self.vault
-                                    .open_grant(&g.grant_id, &g.scope, &g.sealed())
-                                    .ok()
-                                    .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                                let not_revoked = g.revoked_at.is_none();
+                                let not_expired = g.expires_at.map(|exp| exp > now_s).unwrap_or(true);
+                                let valid_scope = g.scope == "connector" || g.scope == "webhook";
+                                if not_revoked && not_expired && valid_scope {
+                                    self.vault
+                                        .open_grant(&g.grant_id, &g.scope, &g.sealed())
+                                        .ok()
+                                        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                                } else {
+                                    None
+                                }
                             })
                     } else {
                         None
@@ -3563,15 +3623,51 @@ impl TurnRunner {
                 ))
             }
             "daemon_routine_update" => {
-                let touches_sensitive = args.get("steps").is_some()
-                    || args.get("steps_json").is_some()
-                    || args.get("stepsJson").is_some()
-                    || args.get("script_args").is_some()
-                    || args.get("scriptArgs").is_some()
-                    || args.get("cron_expr").is_some()
-                    || args.get("cronExpr").is_some()
-                    || args.get("enabled").and_then(Value::as_bool) == Some(true);
-                if is_tainted && touches_sensitive {
+                // P1-9: Protect routine guardrails (`allowed_tools`, `allowed_senders`, `agent_autonomy_profile`,
+                // `max_turns_per_hour`, `max_thread_spawn_depth`, `action_mode`, `system_prompt`, `target_thread`)
+                // from agent self-escalation — inspect both top-level and nested `patch`/`agent_config` objects!
+                let check_obj = |o: &serde_json::Map<String, Value>| -> bool {
+                    o.contains_key("steps")
+                        || o.contains_key("steps_json")
+                        || o.contains_key("stepsJson")
+                        || o.contains_key("script_args")
+                        || o.contains_key("scriptArgs")
+                        || o.contains_key("cron_expr")
+                        || o.contains_key("cronExpr")
+                        || o.get("enabled").and_then(Value::as_bool) == Some(true)
+                        || o.contains_key("allowed_tools")
+                        || o.contains_key("allowedTools")
+                        || o.contains_key("allowed_senders")
+                        || o.contains_key("allowedSenders")
+                        || o.contains_key("agent_autonomy_profile")
+                        || o.contains_key("agentAutonomyProfile")
+                        || o.contains_key("max_turns_per_hour")
+                        || o.contains_key("maxTurnsPerHour")
+                        || o.contains_key("max_thread_spawn_depth")
+                        || o.contains_key("maxThreadSpawnDepth")
+                        || o.contains_key("action_mode")
+                        || o.contains_key("actionMode")
+                        || o.contains_key("system_prompt")
+                        || o.contains_key("systemPrompt")
+                        || o.contains_key("target_thread")
+                        || o.contains_key("targetThread")
+                };
+                let touches_guardrails = args.as_object().map(check_obj).unwrap_or(false)
+                    || args.get("patch").and_then(Value::as_object).map(check_obj).unwrap_or(false)
+                    || args.get("agentConfig").and_then(Value::as_object).map(check_obj).unwrap_or(false)
+                    || args.get("agent_config").and_then(Value::as_object).map(check_obj).unwrap_or(false);
+                if req.headless && touches_guardrails {
+                    return Some(ExecutedToolOutput::err(
+                        json!({
+                            "status": "error",
+                            "ok": false,
+                            "error": "guardrail_self_modification_blocked",
+                            "message": "Headless agents cannot modify routine guardrails, steps, or autonomy profiles.",
+                        })
+                        .to_string(),
+                    ));
+                }
+                if is_tainted && touches_guardrails {
                     let rid = args
                         .get("routine_id")
                         .or_else(|| args.get("routineId"))
@@ -4104,9 +4200,16 @@ impl TurnRunner {
                 })
             })
             .collect();
+        // P2-4: Pin volatile memories suffix to the original user message (within `req.messages.len()`)
+        // so multi-step tool turns never move the suffix onto synthetic tool-result messages and bust KV cache!
         if let Some(volatile) = volatile_suffix {
-            if let Some(last_user) = contents.iter_mut().rev().find(|c| c["role"].as_str() == Some("user")) {
-                if let Some(parts) = last_user.get_mut("parts").and_then(Value::as_array_mut) {
+            let orig_len = req.messages.len().min(contents.len());
+            if let Some(orig_user) = contents[..orig_len]
+                .iter_mut()
+                .rev()
+                .find(|c| c["role"].as_str() == Some("user"))
+            {
+                if let Some(parts) = orig_user.get_mut("parts").and_then(Value::as_array_mut) {
                     parts.push(json!({ "text": format!("\n\n{volatile}") }));
                 }
             }
@@ -4251,10 +4354,17 @@ impl TurnRunner {
                 "content": m["text"].as_str().unwrap_or(""),
             }));
         }
+        // P2-4: Pin volatile memories suffix to the original user message (before synthetic tool-result turns).
         if let Some(volatile) = volatile_suffix {
-            if let Some(last_user) = msgs.iter_mut().rev().find(|m| m["role"].as_str() == Some("user")) {
-                let existing = last_user["content"].as_str().unwrap_or("").to_string();
-                last_user["content"] = json!(format!("{existing}\n\n{volatile}"));
+            let sys_offset = usize::from(!stable_system.trim().is_empty());
+            let orig_end = (sys_offset + req.messages.len()).min(msgs.len());
+            if let Some(orig_user) = msgs[sys_offset..orig_end]
+                .iter_mut()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+            {
+                let existing = orig_user["content"].as_str().unwrap_or("").to_string();
+                orig_user["content"] = json!(format!("{existing}\n\n{volatile}"));
             }
         }
         let mut body = json!({
@@ -4359,11 +4469,23 @@ impl TurnRunner {
             format!("{base}/messages")
         };
         let (stable_system, volatile_suffix) = split_prompt_prefix(&req.system_prompt);
-        // Merge adjacent same-role messages for strict Anthropic alternation and attach volatile suffix to final user turn.
+        // P2-4: Attach volatile memories suffix to the original user message before tool-result turns!
         let mut merged_msgs: Vec<(String, String)> = Vec::new();
-        for m in history {
+        let orig_user_history_idx = history
+            .iter()
+            .take(req.messages.len())
+            .rposition(|m| m["role"].as_str() != Some("assistant"));
+        for (h_idx, m) in history.iter().enumerate() {
             let role = if m["role"].as_str() == Some("assistant") { "assistant" } else { "user" }.to_string();
-            let txt = m["text"].as_str().unwrap_or("").to_string();
+            let mut txt = m["text"].as_str().unwrap_or("").to_string();
+            if Some(h_idx) == orig_user_history_idx {
+                if let Some(volatile) = volatile_suffix {
+                    if !txt.is_empty() {
+                        txt.push_str("\n\n");
+                    }
+                    txt.push_str(volatile);
+                }
+            }
             if let Some(last) = merged_msgs.last_mut() {
                 if last.0 == role {
                     if !last.1.is_empty() && !txt.is_empty() {
@@ -4374,14 +4496,6 @@ impl TurnRunner {
                 }
             }
             merged_msgs.push((role, txt));
-        }
-        if let Some(volatile) = volatile_suffix {
-            if let Some(last_user) = merged_msgs.iter_mut().rev().find(|(r, _)| r == "user") {
-                if !last_user.1.is_empty() {
-                    last_user.1.push_str("\n\n");
-                }
-                last_user.1.push_str(volatile);
-            }
         }
         // Place Anthropic ephemeral HISTORY_PREFIX breakpoint on the penultimate message when multi-turn.
         let cache_breakpoint_idx = if merged_msgs.len() >= 2 {
@@ -4794,24 +4908,36 @@ fn canonicalize_tool_args(tool_name: &str, args: &Value) -> Value {
     Value::Object(out)
 }
 
+/// P1-29: Strict read-only allowlist for parallel `tool_batch` execution.
+/// Any tool not explicitly classified as pure read-only (including webhooks, thread/domain writes,
+/// scripts, shell exec, schedules, browser commits, or unknown tools) runs sequentially!
 fn is_mutating_batch_tool(tool_name: &str) -> bool {
-    matches!(
+    !matches!(
         tool_name,
-        "kira_script_patch"
-            | "kira_script_save"
-            | "kira_script_update"
-            | "kira_script_delete"
-            | "kira_script_run"
-            | "daemon_exec"
-            | "daemon_workspace_exec"
-            | "daemon_schedule_create"
-            | "daemon_schedule_delete"
-            | "daemon_routine_run"
-            | "daemon_routine_update"
-            | "daemon_routine_control"
-            | "browser_commit"
-            | "browser_interact"
-            | "browser_batch"
+        "daemon_host_status"
+            | "daemon_fs_list"
+            | "daemon_fs_read"
+            | "daemon_fs_search"
+            | "daemon_logs_read"
+            | "daemon_schedule_list"
+            | "daemon_routine_list"
+            | "daemon_mcp_list"
+            | "kira_script_list"
+            | "kira_script_inspect"
+            | "browser_snapshot"
+            | "browser_read"
+            | "browser_status"
+            | "browser_tabs"
+            | "kira_thread_get_main"
+            | "kira_thread_list_or_search"
+            | "kira_thread_inspect"
+            | "note_list"
+            | "note_read"
+            | "checklist_list"
+            | "reminder_list"
+            | "query_life_items"
+            | "memory_search"
+            | "calendar_read"
     )
 }
 
@@ -5461,6 +5587,7 @@ mod tests {
                 approval_policy: None,
                 client_created_at_ms: None,
                 headless: false,
+            initial_tainted: false,
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
@@ -5663,6 +5790,7 @@ mod tests {
                 approval_policy: None,
                 client_created_at_ms: None,
                 headless: false,
+            initial_tainted: false,
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
@@ -5810,6 +5938,7 @@ mod tests {
                 approval_policy: None,
                 client_created_at_ms: None,
                 headless: false,
+            initial_tainted: false,
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
@@ -5972,6 +6101,7 @@ mod tests {
                 approval_policy: None,
                 client_created_at_ms: None,
                 headless: false,
+            initial_tainted: false,
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
@@ -6126,6 +6256,7 @@ mod tests {
                 approval_policy: None,
                 client_created_at_ms: None,
                 headless: false,
+            initial_tainted: false,
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
@@ -6221,6 +6352,7 @@ mod tests {
             approval_policy: None,
             client_created_at_ms: None,
             headless: false,
+            initial_tainted: false,
             spawn_depth: 0,
             max_thread_spawn_depth: 2,
             allowed_tools: vec![],
@@ -6596,6 +6728,7 @@ mod tests {
                 approval_policy: None,
                 client_created_at_ms: None,
                 headless: false,
+            initial_tainted: false,
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
@@ -6683,6 +6816,7 @@ mod tests {
                 approval_policy: None,
                 client_created_at_ms: None,
                 headless: false,
+            initial_tainted: false,
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
@@ -7065,6 +7199,7 @@ mod opencode_header_tests {
             approval_policy: None,
             client_created_at_ms: None,
             headless: false,
+            initial_tainted: false,
             spawn_depth: 0,
             max_thread_spawn_depth: 2,
             allowed_tools: vec![],

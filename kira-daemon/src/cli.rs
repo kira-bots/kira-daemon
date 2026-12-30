@@ -188,8 +188,17 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + 
             let parsed_args: serde_json::Value = serde_json::from_str(&args)
                 .map_err(|e| format!("invalid --args JSON: {e}"))?;
             let endpoint = url.unwrap_or_else(|| "https://127.0.0.1:8443/v1/local/tool".to_string());
+            // P1-4: Restrict CLI loopback tool endpoint strictly to localhost/loopback & disable redirects!
+            let parsed_ep = reqwest::Url::parse(&endpoint)
+                .map_err(|e| format!("invalid --url '{endpoint}': {e}"))?;
+            let host = parsed_ep.host_str().unwrap_or("");
+            if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+                return Err(format!("refusing to send loopback token to non-loopback host '{host}'").into());
+            }
             let cert_pem = std::fs::read(dir.join("tls_cert.pem")).ok();
-            let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+            let mut builder = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none());
             if let Some(pem) = cert_pem {
                 if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
                     builder = builder.add_root_certificate(cert);

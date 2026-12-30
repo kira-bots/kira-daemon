@@ -57,20 +57,43 @@ pub struct AppState {
 
 fn load_or_create_loopback_token(data_dir: &std::path::Path) -> String {
     let path = data_dir.join("loopback.token");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let trimmed = existing.trim();
-        if trimmed.len() >= 32 {
-            return trimmed.to_string();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                // P1-4: Tighten overly permissive existing loopback token file immediately.
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            let trimmed = existing.trim();
+            if trimmed.len() >= 32 {
+                return trimmed.to_string();
+            }
         }
     }
     let token = random_hex(32);
     let _ = std::fs::create_dir_all(data_dir);
-    if std::fs::write(&path, format!("{token}\n")).is_ok() {
-        #[cfg(unix)]
+    // P1-4: Create owner-only 0600 file atomically before writing token bytes!
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(&path);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = writeln!(f, "{token}");
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(&path, format!("{token}\n"));
     }
     token
 }
@@ -398,7 +421,7 @@ pub async fn serve(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error
             "kira-daemon listening (HTTP behind TLS reverse proxy; Ed25519 auth enforced)"
         );
         axum_server::bind(addr)
-            .serve(router.into_make_service())
+            .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
     } else {
         let tls_config = RustlsConfig::from_pem(
@@ -413,7 +436,7 @@ pub async fn serve(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error
             "kira-daemon listening (TLS rustls+ring)"
         );
         axum_server::bind_rustls(addr, tls_config)
-            .serve(router.into_make_service())
+            .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
     }
     Ok(())
@@ -2308,28 +2331,55 @@ pub(crate) async fn wait_child_bounded(
 
 pub(crate) fn redact_forensic_text(raw: &str) -> String {
     let mut out = raw.to_string();
+    // P1-11: Redact EVERY occurrence (case-insensitively) of every secret marker, not just the first!
     for marker in [
-        "Bearer ",
         "bearer ",
-        "x-api-key",
-        "authorization",
+        "x-api-key:",
+        "x-api-key=",
+        "authorization:",
         "auth_token=",
         "ct0=",
         "sk-",
-        "AIza",
+        "aiza",
         "ghp_",
         "gho_",
         "xoxb-",
         "xoxp-",
+        "/bot",
     ] {
-        if let Some(idx) = out.find(marker) {
-            let prefix = &out[..idx + marker.len()];
-            let rest = &out[idx + marker.len()..];
-            let token_len = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | ',' | '}'))
-                .unwrap_or(rest.len());
+        let mut cursor = 0usize;
+        let mut iterations = 0usize;
+        while cursor < out.len() && iterations < 64 {
+            iterations += 1;
+            let lower_tail = out[cursor..].to_ascii_lowercase();
+            let Some(rel_idx) = lower_tail.find(marker) else {
+                break;
+            };
+            let abs_start = cursor + rel_idx + marker.len();
+            if abs_start >= out.len() {
+                break;
+            }
+            let rest = &out[abs_start..];
+            // Skip whitespace after header markers like "authorization: "
+            let leading_ws = rest.len() - rest.trim_start_matches(' ').len();
+            let val_start = abs_start + leading_ws;
+            let val_tail = &out[val_start..];
+            if val_tail.starts_with("[REDACTED]") {
+                cursor = val_start + "[REDACTED]".len();
+                continue;
+            }
+            let token_len = val_tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | ',' | '}' | '/' | '?')
+                })
+                .unwrap_or(val_tail.len());
             if token_len >= 6 {
-                out = format!("{prefix}[REDACTED]{}", &rest[token_len..]);
+                let prefix = &out[..val_start];
+                let suffix = &out[val_start + token_len..];
+                out = format!("{prefix}[REDACTED]{suffix}");
+                cursor = val_start + "[REDACTED]".len();
+            } else {
+                cursor = val_start + token_len.max(1);
             }
         }
     }
@@ -4479,6 +4529,8 @@ async fn settle_effect_decision_ext(
     }
 
     // Apply 1-tap quick escalation IMMEDIATELY before dispatching so subsequent tool calls never re-prompt!
+    // P1-1: Session approval scopes ONLY to the approved `decided.kind` (full_session = false) with expiry!
+    // P0-3: Workspace escalation fails transactionally if `save_autonomy_config` cannot persist!
     let approval_source = match escalation.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("session") | Some("session_allow") => {
             state
@@ -4487,24 +4539,26 @@ async fn settle_effect_decision_ext(
                     eff_turn_id.as_deref(),
                     eff_chat_id.as_deref(),
                     Some(decided.kind.as_str()),
-                    true,
+                    false,
                 )
                 .await;
             "session_allow"
         }
         Some("workspace_full") | Some("full") | Some("full_autonomy") => {
+            let cur = crate::autonomy::load_autonomy_config(&state.db).await;
+            let updated = crate::autonomy::apply_autonomy_patch(cur, &json!({ "fullAutonomy": true }));
+            crate::autonomy::save_autonomy_config(&state.db, updated)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist workspace full autonomy: {e}")))?;
             state
                 .turn_runner
                 .grant_session_allow(
                     eff_turn_id.as_deref(),
                     eff_chat_id.as_deref(),
                     Some(decided.kind.as_str()),
-                    true,
+                    false,
                 )
                 .await;
-            let cur = crate::autonomy::load_autonomy_config(&state.db).await;
-            let updated = crate::autonomy::apply_autonomy_patch(cur, &json!({ "fullAutonomy": true }));
-            let _ = crate::autonomy::save_autonomy_config(&state.db, updated).await;
             "policy_full_autonomy"
         }
         _ => "user_manual",
@@ -4614,42 +4668,59 @@ async fn finish_approved_effect_dispatch(
         .await;
 
     // 2. Auto-resume any paused routine occurrence waiting on this effect_id!
+    // P1-18: ONLY resume when settled status == "succeeded", and preserve taint across the checkpoint!
     if !turn_resumed {
         if let Some(ref occ_id) = settled.occurrence_id {
-            let step_idx = payload_val
-                .get("step_index")
-                .or_else(|| payload_val.get("stepIndex"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let out_txt = settled
-                .result_json
-                .clone()
-                .or_else(|| settled.last_error.clone())
-                .unwrap_or_else(|| settled.status.clone());
-            let _ = state
-                .db
-                .upsert_checkpoint(crate::db::RoutineCheckpointRow {
-                    occurrence_id: occ_id.clone(),
-                    step_index: step_idx,
-                    output_text: out_txt,
-                    tainted: false,
-                    updated_at: now_unix_millis(),
-                })
-                .await;
-            if let Ok(routines) = state.db.list_routines(false).await {
-                let target_occ = occ_id.clone();
-                if let Some(rt) = routines.into_iter().find(|r| {
-                    target_occ.starts_with(&format!("occ_{}_", r.routine_id))
-                        || payload_val
-                            .get("routine_id")
-                            .and_then(Value::as_str)
-                            == Some(r.routine_id.as_str())
-                }) {
-                    let sched = Arc::clone(&state.scheduler);
-                    tokio::spawn(async move {
-                        let _ = sched.execute_occurrence(&rt, &target_occ).await;
-                    });
+            if settled.status == "succeeded" {
+                let step_idx = payload_val
+                    .get("step_index")
+                    .or_else(|| payload_val.get("stepIndex"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let prev_tainted = payload_val
+                    .get("tainted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let out_txt = settled
+                    .result_json
+                    .clone()
+                    .unwrap_or_else(|| settled.status.clone());
+                let _ = state
+                    .db
+                    .upsert_checkpoint(crate::db::RoutineCheckpointRow {
+                        occurrence_id: occ_id.clone(),
+                        step_index: step_idx,
+                        output_text: out_txt,
+                        tainted: prev_tainted,
+                        updated_at: now_unix_millis(),
+                    })
+                    .await;
+                if let Ok(routines) = state.db.list_routines(false).await {
+                    let target_occ = occ_id.clone();
+                    if let Some(rt) = routines.into_iter().find(|r| {
+                        target_occ.starts_with(&format!("occ_{}_", r.routine_id))
+                            || payload_val
+                                .get("routine_id")
+                                .and_then(Value::as_str)
+                                == Some(r.routine_id.as_str())
+                    }) {
+                        let sched = Arc::clone(&state.scheduler);
+                        tokio::spawn(async move {
+                            let _ = sched.execute_occurrence(&rt, &target_occ).await;
+                        });
+                    }
                 }
+            } else {
+                let _ = state
+                    .db
+                    .update_occurrence_status(
+                        occ_id.clone(),
+                        "failed".to_string(),
+                        None,
+                        Some(now_unix_millis()),
+                        settled.last_error.clone().or_else(|| Some(format!("approved effect {}", settled.status))),
+                    )
+                    .await;
             }
         }
     }
@@ -4662,21 +4733,23 @@ async fn finish_approved_effect_dispatch(
         )
     {
         let is_failed = matches!(settled.status.as_str(), "failed" | "outcome_unknown");
+        let short_target: String = redact_forensic_text(&settled.target).chars().take(64).collect();
         let _ = state
             .scheduler
             .dispatch_event_push(crate::scheduler::DaemonPushEvent {
                 seq: ev_seq,
                 kind: if is_failed { "effect_failed" } else { "effect_completed" }.to_string(),
                 title: if is_failed {
-                    format!("Action failed: {}", settled.target)
+                    format!("Action failed: {short_target}")
                 } else {
-                    format!("Action completed: {}", settled.target)
+                    format!("Action completed: {short_target}")
                 },
                 body: settled
                     .last_error
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format!("Approved action {} finished.", settled.target)),
+                    .map(|e| redact_forensic_text(&e).chars().take(240).collect())
+                    .unwrap_or_else(|| format!("Approved action {short_target} finished.")),
                 category: "KIRA_GENERAL".to_string(),
                 thread_id: eff_chat_id.clone().or_else(|| settled.occurrence_id.clone()),
                 space_id: eff_space_id,
@@ -5020,11 +5093,74 @@ async fn execute_approved_effect(
             ("failed", None, Some(format!("unknown routine '{routine_id}'")))
         }
     } else if effect.kind == "webhook" {
-        (
-            "succeeded",
-            Some(json!({ "acknowledged": true, "kind": effect.kind }).to_string()),
-            None,
+        // P1-18: Actually execute approved routine webhook steps via `execute_webhook_call` (not fake ack!).
+        let args_obj = payload.get("arguments").unwrap_or(&payload);
+        let autonomy = crate::autonomy::load_autonomy_config(&state.db).await;
+        let connector_id = args_obj.get("connector_id").or_else(|| args_obj.get("connectorId")).and_then(Value::as_str);
+        let raw_url = args_obj.get("url").and_then(Value::as_str);
+        let method = args_obj.get("method").and_then(Value::as_str).unwrap_or("POST");
+        let text_msg = args_obj.get("text").or_else(|| args_obj.get("message")).and_then(Value::as_str);
+        let body_val = args_obj.get("body");
+        let headers: std::collections::HashMap<String, String> = args_obj
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+            .unwrap_or_default();
+        let conn_secret = if let Some(cid) = connector_id {
+            if let Some(conn) = autonomy.connectors.iter().find(|c| c.enabled && c.id.eq_ignore_ascii_case(cid)) {
+                if let Some(ref gid) = conn.secret_grant_id {
+                    let now_s = now_unix_secs();
+                    state.db.get_vault_grant(gid.clone()).await.ok().flatten().and_then(|g| {
+                        let not_revoked = g.revoked_at.is_none();
+                        let not_expired = g.expires_at.map(|exp| exp > now_s).unwrap_or(true);
+                        let valid_scope = g.scope == "connector" || g.scope == "webhook";
+                        if not_revoked && not_expired && valid_scope {
+                            state.vault.open_grant(&g.grant_id, &g.scope, &g.sealed()).ok().and_then(|b| String::from_utf8(b.to_vec()).ok())
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        match crate::autonomy::execute_webhook_call(
+            &http, &autonomy, connector_id, raw_url, method, &headers, body_val, text_msg, conn_secret.as_deref(),
         )
+        .await
+        {
+            Ok(v) => ("succeeded", Some(v.to_string()), None),
+            Err(e) => ("failed", None, Some(e)),
+        }
+    } else if effect.kind == "script" {
+        // P1-18: Execute approved routine script steps via `run_saved_script_on_db`!
+        let args_obj = payload.get("arguments").unwrap_or(&payload);
+        let script_id = args_obj
+            .get("script_id")
+            .or_else(|| args_obj.get("scriptId"))
+            .or_else(|| payload.get("script_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if script_id.is_empty() {
+            ("failed", None, Some("approved script effect missing script_id".to_string()))
+        } else {
+            let script_args = args_obj.get("args").cloned().unwrap_or_else(|| json!({}));
+            match run_saved_script_on_db(&state.db, script_id, &script_args, 60).await {
+                Ok(v) => ("succeeded", Some(v.to_string()), None),
+                Err((_, _, msg)) => ("failed", None, Some(msg)),
+            }
+        }
     } else {
         (
             "failed",
@@ -5100,16 +5236,27 @@ async fn handle_inbound_trigger(
     let Some(rt) = routines.into_iter().find(|r| r.routine_id == trigger.routine_id) else {
         return api_error(StatusCode::NOT_FOUND, "linked routine not found");
     };
-
-    let now = now_unix_millis();
-    if let Some(entry) = triggers.get_mut(&trigger_id) {
-        entry.last_fired_at = Some(now);
-        entry.fire_count = entry.fire_count.saturating_add(1);
-        let _ = crate::autonomy::save_inbound_triggers(&state.db, &triggers).await;
+    // P1-6: Reject triggers targeting disabled routines and support idempotent delivery keys!
+    if !rt.enabled {
+        return api_error(StatusCode::CONFLICT, "linked routine is disabled");
     }
 
-    let occ_id = format!("occ_trig_{:x}_{}", now, random_hex(4));
-    let _ = state
+    let now = now_unix_millis();
+    let delivery_id = parts
+        .headers
+        .get("x-kira-delivery-id")
+        .or_else(|| parts.headers.get("x-github-delivery"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 96);
+    let occ_id = if let Some(did) = delivery_id {
+        let digest = hex::encode(sha2::Sha256::digest(format!("{trigger_id}:{did}").as_bytes()));
+        format!("occ_trig_{}", &digest[..20])
+    } else {
+        format!("occ_trig_{:x}_{}", now, random_hex(4))
+    };
+    // P1-6: Atomic single-statement reservation & duplicate-delivery replay rejection!
+    match state
         .db
         .ensure_occurrence(ScheduledOccurrenceRow {
             occurrence_id: occ_id.clone(),
@@ -5122,7 +5269,37 @@ async fn handle_inbound_trigger(
             summary: None,
             raw_output: None,
         })
-        .await;
+        .await
+    {
+        Ok(false) if delivery_id.is_some() => {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "duplicate": true,
+                    "triggerId": trigger_id,
+                    "routineId": trigger.routine_id,
+                    "occurrenceId": occ_id,
+                })),
+            )
+                .into_response();
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to reserve occurrence: {e}"),
+            );
+        }
+    }
+
+    // Re-read fresh triggers map before updating fire counters to avoid clobbering concurrent edits.
+    let mut fresh_triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+    if let Some(entry) = fresh_triggers.get_mut(&trigger_id) {
+        entry.last_fired_at = Some(now);
+        entry.fire_count = entry.fire_count.saturating_add(1);
+        let _ = crate::autonomy::save_inbound_triggers(&state.db, &fresh_triggers).await;
+    }
     let _ = state
         .db
         .append_event(
@@ -5166,6 +5343,18 @@ async fn handle_local_tool(
     req: Request<Body>,
 ) -> Response {
     let (parts, body) = req.into_parts();
+    // P1-4: Strictly enforce loopback peer IP on network listener (fail closed when non-loopback!).
+    #[cfg(not(test))]
+    {
+        let peer_is_loopback = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip().is_loopback())
+            .unwrap_or(false);
+        if !peer_is_loopback {
+            return api_error(StatusCode::FORBIDDEN, "loopback tool endpoint only accepts localhost connections");
+        }
+    }
     let supplied = parts
         .headers
         .get("x-kira-loopback-token")

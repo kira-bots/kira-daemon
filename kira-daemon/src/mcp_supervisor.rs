@@ -482,6 +482,89 @@ impl McpSupervisor {
                 "remote MCP redirect HTTP {status} blocked"
             )));
         }
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+            .unwrap_or(false);
+        if !status.is_success() {
+            return Err(McpSupervisorError::Protocol(format!(
+                "remote MCP HTTP {status}"
+            )));
+        }
+        // P1-19: Incremental Streamable HTTP / SSE framing — parse multi-line `data:` events
+        // as chunks arrive and return immediately when JSON-RPC response with matching `id == req_id` arrives
+        // instead of hanging until EOF on persistent SSE streams!
+        if is_sse {
+            let mut text_buf = String::new();
+            let mut total_bytes = 0usize;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| McpSupervisorError::OutcomeUnknown(format!("http read failed: {e}")))?
+            {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > MAX_STDIO_LINE_BYTES {
+                    return Err(McpSupervisorError::LineLimitExceeded);
+                }
+                text_buf.push_str(&String::from_utf8_lossy(&chunk));
+                let normalized = text_buf.replace("\r\n", "\n");
+                let mut parts: Vec<&str> = normalized.split("\n\n").collect();
+                let trailing = parts.pop().unwrap_or("").to_string();
+                for block in parts {
+                    let mut data_lines = Vec::new();
+                    for line in block.lines() {
+                        if let Some(d) = line.strip_prefix("data:") {
+                            data_lines.push(d.trim_start());
+                        }
+                    }
+                    if data_lines.is_empty() {
+                        continue;
+                    }
+                    let joined = data_lines.join("\n");
+                    let trimmed = joined.trim();
+                    if trimmed.is_empty() || trimmed == "[DONE]" {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        let id_matches = v
+                            .get("id")
+                            .and_then(Value::as_u64)
+                            .map(|id| id == req_id)
+                            .unwrap_or(false);
+                        if id_matches && (v.get("result").is_some() || v.get("error").is_some()) {
+                            return extract_jsonrpc_result(v);
+                        }
+                    }
+                }
+                text_buf = trailing;
+            }
+            // Check any final unterminated SSE frame at EOF.
+            let mut data_lines = Vec::new();
+            for line in text_buf.lines() {
+                if let Some(d) = line.strip_prefix("data:") {
+                    data_lines.push(d.trim_start());
+                }
+            }
+            if !data_lines.is_empty() {
+                let joined = data_lines.join("\n");
+                if let Ok(v) = serde_json::from_str::<Value>(joined.trim()) {
+                    let id_matches = v
+                        .get("id")
+                        .and_then(Value::as_u64)
+                        .map(|id| id == req_id)
+                        .unwrap_or(false);
+                    if id_matches && (v.get("result").is_some() || v.get("error").is_some()) {
+                        return extract_jsonrpc_result(v);
+                    }
+                }
+            }
+            return Err(McpSupervisorError::Protocol(format!(
+                "SSE stream ended without matching JSON-RPC response for id={req_id}"
+            )));
+        }
+
         let mut bytes = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -493,39 +576,11 @@ impl McpSupervisor {
             }
             bytes.extend_from_slice(&chunk);
         }
-        if !status.is_success() {
-            return Err(McpSupervisorError::Protocol(format!(
-                "remote MCP HTTP {status}"
-            )));
-        }
-        let parsed: Value = match serde_json::from_slice::<Value>(&bytes) {
-            Ok(v) => v,
-            Err(_) => {
-                // Support Streamable HTTP / SSE responses (`event: message\ndata: {...}\n\n`)
-                // used by T3 Code and modern remote MCP servers.
-                let text = String::from_utf8_lossy(&bytes);
-                let mut last_json: Option<Value> = None;
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if let Some(data) = trimmed.strip_prefix("data:") {
-                        let candidate = data.trim();
-                        if candidate.is_empty() || candidate == "[DONE]" {
-                            continue;
-                        }
-                        if let Ok(v) = serde_json::from_str::<Value>(candidate) {
-                            if v.get("result").is_some() || v.get("error").is_some() {
-                                last_json = Some(v);
-                            }
-                        }
-                    }
-                }
-                last_json.ok_or_else(|| {
-                    McpSupervisorError::Protocol(
-                        "invalid JSON-RPC or SSE response from remote MCP server".to_string(),
-                    )
-                })?
-            }
-        };
+        let parsed: Value = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+            McpSupervisorError::Protocol(
+                "invalid JSON-RPC response from remote MCP server".to_string(),
+            )
+        })?;
         extract_jsonrpc_result(parsed)
     }
 
