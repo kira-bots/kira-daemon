@@ -558,10 +558,11 @@ impl TurnRunner {
             _ => None,
         };
 
-        // 1. P0-2 / P1-1: Restrictive `readonly` (persisted workspace OR request-level) ALWAYS wins first!
-        if (!persisted.full_autonomy && persisted_slot == "readonly")
+        // 1. P0-2 / P1-1: Restrictive `readonly` (persisted workspace OR request-level) ALWAYS wins first,
+        // unconditionally — even when master `full_autonomy` is enabled!
+        if persisted_slot == "readonly"
             || req_slot == Some("readonly")
-            || (req.headless && !persisted.full_autonomy && persisted.routine_agent_policy == "readonly")
+            || (req.headless && persisted.routine_agent_policy == "readonly")
         {
             return ("deny", "policy_readonly");
         }

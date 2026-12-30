@@ -2132,7 +2132,7 @@ impl RoutineScheduler {
             return;
         };
         let autonomy = crate::autonomy::load_autonomy_config(&self.db).await;
-        if !autonomy.full_autonomy && autonomy.routine_agent_policy == "readonly" {
+        if autonomy.routine_agent_policy == "readonly" {
             let _ = self
                 .db
                 .append_event(
