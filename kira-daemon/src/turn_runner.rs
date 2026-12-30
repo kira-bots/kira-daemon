@@ -6485,6 +6485,18 @@ mod tests {
         script_req.tools.push(TurnToolSpec { name: "kira_script_inspect".into(), description: "".into(), input_schema: json!({}) });
         script_req.tools.push(TurnToolSpec { name: "kira_script_patch".into(), description: "".into(), input_schema: json!({}) });
         script_req.tools.push(TurnToolSpec { name: "tool_batch".into(), description: "".into(), input_schema: json!({}) });
+        // P1-3: Under default "ask" policy, script mutation must request HITL approval!
+        let ask_save = runner
+            .execute_tool(&script_req, "c_s0", "kira_script_save", &json!({ "id": "demo_s", "runtime": "sh", "source": "echo hello\n" }), &live)
+            .await;
+        assert!(ask_save.result_json.contains("human_approval_required"), "ask mode must prompt HITL: {}", ask_save.result_json);
+        {
+            let mut st = live.lock().await;
+            st.pending_approval_rxs.clear();
+            st.pending_approval_id = None;
+        }
+        // Under explicit scriptPatch="full", direct in-daemon script save/patch/inspect executes cleanly!
+        script_req.approval_policy = Some(json!({ "scriptPatch": "full", "scriptRun": "full" }));
         let save_out = runner
             .execute_tool(&script_req, "c_s1", "kira_script_save", &json!({ "id": "demo_s", "runtime": "sh", "source": "echo hello\necho world\n" }), &live)
             .await;
