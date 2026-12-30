@@ -144,30 +144,12 @@ pub async fn execute_domain_tool(
     match tool_name {
         // ==================== THREAD ORCHESTRATION ====================
         "kira_thread_get_main" => {
+            // P0-2: Strictly read-only — never silently create or restore a main thread row on read!
             let threads = db.list_synced_threads(Some(space_id.to_string()), false).await.map_err(|e| e.to_string())?;
-            let main = if let Some(existing) = threads.into_iter().find(|t| t.is_main) {
-                existing
-            } else {
-                let row = SyncedThreadRow {
-                    chat_id: format!("main_{space_id}"),
-                    space_id: space_id.to_string(),
-                    title: "Main".to_string(),
-                    is_main: true,
-                    kind: "main".to_string(),
-                    parent_chat_id: None,
-                    model_id: None,
-                    provider: None,
-                    effort: None,
-                    system_prompt: None,
-                    temperature: None,
-                    archived: false,
-                    pinned: true,
-                    deleted: false,
-                    updated_at: now,
-                    sync_cursor: 0,
-                };
-                db.upsert_synced_thread(row.clone()).await.map_err(|e| e.to_string())?
-            };
+            let main = threads
+                .into_iter()
+                .find(|t| t.is_main && !t.deleted)
+                .ok_or_else(|| format!("no main thread exists in space '{space_id}'"))?;
             Ok(json!({
                 "ok": true,
                 "status": "ok",
@@ -843,31 +825,13 @@ pub async fn execute_domain_tool(
 
 pub async fn resolve_thread_target(db: &DaemonDb, space_id: &str, target: &str) -> Result<String, String> {
     if target.eq_ignore_ascii_case("main") {
+        // P0-2: Strictly read-only — never create or mutate SQLite rows during target resolution!
         let threads = db.list_synced_threads(Some(space_id.to_string()), false).await.map_err(|e| e.to_string())?;
-        if let Some(m) = threads.into_iter().find(|t| t.is_main) {
-            return Ok(m.chat_id);
-        }
-        let now = now_unix_millis();
-        let row = SyncedThreadRow {
-            chat_id: format!("main_{space_id}"),
-            space_id: space_id.to_string(),
-            title: "Main".to_string(),
-            is_main: true,
-            kind: "main".to_string(),
-            parent_chat_id: None,
-            model_id: None,
-            provider: None,
-            effort: None,
-            system_prompt: None,
-            temperature: None,
-            archived: false,
-            pinned: true,
-            deleted: false,
-            updated_at: now,
-            sync_cursor: 0,
-        };
-        let saved = db.upsert_synced_thread(row).await.map_err(|e| e.to_string())?;
-        return Ok(saved.chat_id);
+        return threads
+            .into_iter()
+            .find(|t| t.is_main && !t.deleted)
+            .map(|m| m.chat_id)
+            .ok_or_else(|| format!("no main thread exists in space '{space_id}'"));
     }
     Ok(target.to_string())
 }
@@ -1032,6 +996,28 @@ mod tests {
     #[tokio::test]
     async fn headless_domains_threads_and_calendar_writes_work_offline() {
         let db = DaemonDb::open_in_memory().unwrap();
+        // Seed synced main thread (kira_thread_get_main is strictly read-only, P0-2).
+        let now = now_unix_millis();
+        db.upsert_synced_thread(SyncedThreadRow {
+            chat_id: "main_sp1".to_string(),
+            space_id: "sp1".to_string(),
+            title: "Main".to_string(),
+            is_main: true,
+            kind: "main".to_string(),
+            parent_chat_id: None,
+            model_id: None,
+            provider: None,
+            effort: None,
+            system_prompt: None,
+            temperature: None,
+            archived: false,
+            pinned: true,
+            deleted: false,
+            updated_at: now,
+            sync_cursor: 0,
+        })
+        .await
+        .unwrap();
         // 1. Main thread + spawn with effort/provider/system_prompt + update + list
         let main = execute_domain_tool(&db, "sp1", None, "kira_thread_get_main", &json!({}))
             .await

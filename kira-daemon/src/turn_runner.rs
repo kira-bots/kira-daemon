@@ -2496,7 +2496,8 @@ impl TurnRunner {
                         .iter()
                         .any(|a| a.eq_ignore_ascii_case(tool_name) || a == "*");
                     let autonomy = crate::autonomy::load_autonomy_config(&self.db).await;
-                    let is_readonly = !autonomy.full_autonomy && autonomy.routine_agent_policy == "readonly";
+                    // P0-2: Explicit `readonly` ALWAYS blocks headless writes even when `full_autonomy` is set!
+                    let is_readonly = autonomy.routine_agent_policy == "readonly";
                     if !explicitly_allowed || is_readonly {
                         return ExecutedToolOutput::err(
                             json!({

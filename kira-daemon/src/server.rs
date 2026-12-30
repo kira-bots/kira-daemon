@@ -4502,55 +4502,36 @@ async fn settle_effect_decision_ext(
     escalation: Option<&str>,
     async_dispatch: bool,
 ) -> Result<crate::db::DaemonEffectRow, (StatusCode, String)> {
-    // P0-3: For workspace_full escalation, pre-check effect pending state and persist workspace autonomy
-    // BEFORE committing `decide_effect`, rolling back autonomy cleanly if `decide_effect` fails!
+    // P0-3: For workspace_full escalation, commit BOTH `daemon_effects` decision AND `autonomy_config_v1`
+    // inside ONE atomic SQLite ACID transaction (`decide_effect_with_meta`) so partial escalation is impossible!
     let esc_norm = escalation.map(|s| s.trim().to_ascii_lowercase());
     let is_workspace_full = approved
         && matches!(
             esc_norm.as_deref(),
             Some("workspace_full") | Some("full") | Some("full_autonomy")
         );
-    let prev_autonomy_for_rollback = if is_workspace_full {
-        let existing = state
-            .db
-            .get_effect(effect_id.to_string())
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("effect '{effect_id}' not found")))?;
-        if existing.status != "pending_approval" {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("effect '{effect_id}' is not pending_approval (status={})", existing.status),
-            ));
-        }
+    let meta_update = if is_workspace_full {
         let cur = crate::autonomy::load_autonomy_config(&state.db).await;
-        let updated = crate::autonomy::apply_autonomy_patch(cur.clone(), &json!({ "fullAutonomy": true }));
-        crate::autonomy::save_autonomy_config(&state.db, updated)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist workspace full autonomy: {e}")))?;
-        Some(cur)
+        let mut updated = crate::autonomy::apply_autonomy_patch(cur, &json!({ "fullAutonomy": true }));
+        updated.updated_at = now_unix_millis();
+        let serialized = serde_json::to_string(&updated.normalized())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Some((crate::autonomy::AUTONOMY_META_KEY.to_string(), serialized))
     } else {
         None
     };
 
-    let decided = match state
+    let decided = state
         .db
-        .decide_effect(
+        .decide_effect_with_meta(
             effect_id.to_string(),
             approved,
             decision_by.clone(),
             decision_sig_hex,
+            meta_update,
         )
         .await
-    {
-        Ok(d) => d,
-        Err(e) => {
-            if let Some(prev_cfg) = prev_autonomy_for_rollback {
-                let _ = crate::autonomy::save_autonomy_config(&state.db, prev_cfg).await;
-            }
-            return Err((StatusCode::CONFLICT, e.to_string()));
-        }
-    };
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
 
     let eff_payload: Value = serde_json::from_str(&decided.payload_json).unwrap_or(Value::Null);
     let eff_chat_id = eff_payload

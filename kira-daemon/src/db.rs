@@ -603,6 +603,7 @@ enum DbCommand {
         approved: bool,
         decision_by: String,
         decision_sig_hex: String,
+        meta_update: Option<(String, String)>,
         reply: oneshot::Sender<Result<DaemonEffectRow, DbError>>,
     },
     ExpireEffect {
@@ -1263,11 +1264,26 @@ impl DaemonDb {
         decision_by: String,
         decision_sig_hex: String,
     ) -> Result<DaemonEffectRow, DbError> {
+        self.decide_effect_with_meta(effect_id, approved, decision_by, decision_sig_hex, None)
+            .await
+    }
+
+    /// P0-3: Atomically commits an effect decision AND an optional `daemon_meta` update
+    /// (e.g. `autonomy_config_v1`) inside ONE SQLite ACID transaction so partial escalation is impossible.
+    pub async fn decide_effect_with_meta(
+        &self,
+        effect_id: String,
+        approved: bool,
+        decision_by: String,
+        decision_sig_hex: String,
+        meta_update: Option<(String, String)>,
+    ) -> Result<DaemonEffectRow, DbError> {
         self.call(|reply| DbCommand::DecideEffect {
             effect_id,
             approved,
             decision_by,
             decision_sig_hex,
+            meta_update,
             reply,
         })
         .await
@@ -2907,12 +2923,14 @@ fn handle_command(
             approved,
             decision_by,
             decision_sig_hex,
+            meta_update,
             reply,
         } => {
             let res = (|| -> Result<DaemonEffectRow, DbError> {
                 let now = now_unix_millis();
                 let next_status = if approved { "approved" } else { "denied" };
-                let changed = conn.execute(
+                let tx = conn.unchecked_transaction()?;
+                let changed = tx.execute(
                     "UPDATE daemon_effects
                      SET status = ?1, decision_by = ?2, decision_sig_hex = ?3, updated_at = ?4
                      WHERE effect_id = ?5 AND status = 'pending_approval'",
@@ -2923,6 +2941,14 @@ fn handle_command(
                         "effect {effect_id} is not pending_approval"
                     )));
                 }
+                if let Some((meta_key, meta_val)) = meta_update {
+                    tx.execute(
+                        "INSERT INTO daemon_meta (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![meta_key, meta_val],
+                    )?;
+                }
+                tx.commit()?;
                 get_effect_internal(conn, &effect_id)?
                     .ok_or_else(|| DbError::NotFound(effect_id))
             })();
