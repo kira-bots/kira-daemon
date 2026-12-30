@@ -4458,6 +4458,41 @@ async fn handle_approval_decision(
     }
 }
 
+/// P0-1: Centralized active vault grant unsealer enforcing `!revoked`, millisecond `expires_at`,
+/// and exact scope membership across automatic, approved, routine, and inbound trigger paths.
+pub async fn open_active_vault_grant(
+    db: &DaemonDb,
+    vault: &DaemonVault,
+    grant_id: &str,
+    allowed_scopes: &[&str],
+) -> Result<String, String> {
+    let g = db
+        .get_vault_grant(grant_id.to_string())
+        .await
+        .map_err(|e| format!("vault grant lookup failed: {e}"))?
+        .ok_or_else(|| format!("vault grant '{grant_id}' not found"))?;
+    if g.revoked {
+        return Err(format!("vault grant '{grant_id}' has been revoked"));
+    }
+    let now_ms = now_unix_millis();
+    if let Some(exp) = g.expires_at {
+        if exp <= now_ms {
+            return Err(format!("vault grant '{grant_id}' has expired"));
+        }
+    }
+    if !allowed_scopes.iter().any(|s| *s == g.scope.as_str()) {
+        return Err(format!(
+            "vault grant '{grant_id}' scope '{}' not permitted (expected {:?})",
+            g.scope, allowed_scopes
+        ));
+    }
+    let bytes = vault
+        .open_grant(&g.grant_id, &g.scope, &g.sealed())
+        .map_err(|e| format!("failed to unseal vault grant '{grant_id}': {e}"))?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| format!("vault grant '{grant_id}' is not valid UTF-8"))
+}
+
 async fn settle_effect_decision_ext(
     state: &Arc<AppState>,
     effect_id: &str,
@@ -4467,7 +4502,38 @@ async fn settle_effect_decision_ext(
     escalation: Option<&str>,
     async_dispatch: bool,
 ) -> Result<crate::db::DaemonEffectRow, (StatusCode, String)> {
-    let decided = state
+    // P0-3: For workspace_full escalation, pre-check effect pending state and persist workspace autonomy
+    // BEFORE committing `decide_effect`, rolling back autonomy cleanly if `decide_effect` fails!
+    let esc_norm = escalation.map(|s| s.trim().to_ascii_lowercase());
+    let is_workspace_full = approved
+        && matches!(
+            esc_norm.as_deref(),
+            Some("workspace_full") | Some("full") | Some("full_autonomy")
+        );
+    let prev_autonomy_for_rollback = if is_workspace_full {
+        let existing = state
+            .db
+            .get_effect(effect_id.to_string())
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("effect '{effect_id}' not found")))?;
+        if existing.status != "pending_approval" {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("effect '{effect_id}' is not pending_approval (status={})", existing.status),
+            ));
+        }
+        let cur = crate::autonomy::load_autonomy_config(&state.db).await;
+        let updated = crate::autonomy::apply_autonomy_patch(cur.clone(), &json!({ "fullAutonomy": true }));
+        crate::autonomy::save_autonomy_config(&state.db, updated)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist workspace full autonomy: {e}")))?;
+        Some(cur)
+    } else {
+        None
+    };
+
+    let decided = match state
         .db
         .decide_effect(
             effect_id.to_string(),
@@ -4476,7 +4542,15 @@ async fn settle_effect_decision_ext(
             decision_sig_hex,
         )
         .await
-        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+    {
+        Ok(d) => d,
+        Err(e) => {
+            if let Some(prev_cfg) = prev_autonomy_for_rollback {
+                let _ = crate::autonomy::save_autonomy_config(&state.db, prev_cfg).await;
+            }
+            return Err((StatusCode::CONFLICT, e.to_string()));
+        }
+    };
 
     let eff_payload: Value = serde_json::from_str(&decided.payload_json).unwrap_or(Value::Null);
     let eff_chat_id = eff_payload
@@ -4545,11 +4619,6 @@ async fn settle_effect_decision_ext(
             "session_allow"
         }
         Some("workspace_full") | Some("full") | Some("full_autonomy") => {
-            let cur = crate::autonomy::load_autonomy_config(&state.db).await;
-            let updated = crate::autonomy::apply_autonomy_patch(cur, &json!({ "fullAutonomy": true }));
-            crate::autonomy::save_autonomy_config(&state.db, updated)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist workspace full autonomy: {e}")))?;
             state
                 .turn_runner
                 .grant_session_allow(
@@ -5003,32 +5072,27 @@ async fn execute_approved_effect(
             if let Some(conn) = autonomy_cfg
                 .connectors
                 .iter()
-                .find(|c| c.id.eq_ignore_ascii_case(cid))
+                .find(|c| c.enabled && c.id.eq_ignore_ascii_case(cid))
             {
                 if let Some(ref gid) = conn.secret_grant_id {
-                    state
-                        .db
-                        .get_vault_grant(gid.clone())
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|g| {
-    state
-        .vault
-        .open_grant(&g.grant_id, &g.scope, &g.sealed())
-        .ok()
-        .and_then(|b| String::from_utf8(b.to_vec()).ok())
-})
+                    match open_active_vault_grant(&state.db, &state.vault, gid, &["connector", "webhook"]).await {
+                        Ok(s) => Some(s),
+                        Err(e) => return ("failed", None, Some(e)),
+                    }
                 } else {
                     None
                 }
             } else {
-                None
+                return ("failed", None, Some(format!("connector '{cid}' not found or disabled")));
             }
         } else {
             None
         };
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
         match crate::autonomy::execute_webhook_call(
             &http,
             &autonomy_cfg,
@@ -5042,7 +5106,7 @@ async fn execute_approved_effect(
         )
         .await
         {
-            Ok(v) if v.get("ok").and_then(Value::as_bool).unwrap_or(true) => {
+            Ok(v) if v.get("ok").and_then(Value::as_bool).unwrap_or(false) => {
                 ("succeeded", Some(v.to_string()), None)
             }
             Ok(v) => ("failed", Some(v.to_string()), Some("webhook_non_2xx".into())),
@@ -5109,22 +5173,15 @@ async fn execute_approved_effect(
         let conn_secret = if let Some(cid) = connector_id {
             if let Some(conn) = autonomy.connectors.iter().find(|c| c.enabled && c.id.eq_ignore_ascii_case(cid)) {
                 if let Some(ref gid) = conn.secret_grant_id {
-                    let now_s = now_unix_secs();
-                    state.db.get_vault_grant(gid.clone()).await.ok().flatten().and_then(|g| {
-                        let not_revoked = !g.revoked;
-                        let not_expired = g.expires_at.map(|exp| exp > now_s).unwrap_or(true);
-                        let valid_scope = g.scope == "connector" || g.scope == "webhook";
-                        if not_revoked && not_expired && valid_scope {
-                            state.vault.open_grant(&g.grant_id, &g.scope, &g.sealed()).ok().and_then(|b| String::from_utf8(b.to_vec()).ok())
-                        } else {
-                            None
-                        }
-                    })
+                    match open_active_vault_grant(&state.db, &state.vault, gid, &["connector", "webhook"]).await {
+                        Ok(s) => Some(s),
+                        Err(e) => return ("failed", None, Some(e)),
+                    }
                 } else {
                     None
                 }
             } else {
-                None
+                return ("failed", None, Some(format!("connector '{cid}' not found or disabled")));
             }
         } else {
             None
@@ -5139,7 +5196,15 @@ async fn execute_approved_effect(
         )
         .await
         {
-            Ok(v) => ("succeeded", Some(v.to_string()), None),
+            Ok(v) => {
+                // P1-18: Classify non-2xx webhooks as failed instead of falsely succeeding!
+                let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                if ok {
+                    ("succeeded", Some(v.to_string()), None)
+                } else {
+                    ("failed", Some(v.to_string()), Some(format!("webhook returned HTTP {}", v.get("httpStatus").and_then(Value::as_u64).unwrap_or(0))))
+                }
+            }
             Err(e) => ("failed", None, Some(e)),
         }
     } else if effect.kind == "script" {
@@ -5157,7 +5222,17 @@ async fn execute_approved_effect(
         } else {
             let script_args = args_obj.get("args").cloned().unwrap_or_else(|| json!({}));
             match run_saved_script_on_db(&state.db, script_id, &script_args, 60).await {
-                Ok(v) => ("succeeded", Some(v.to_string()), None),
+                Ok(v) => {
+                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or_else(|| {
+                        v.get("exitCode").and_then(Value::as_i64).unwrap_or(1) == 0
+                    });
+                    if ok {
+                        ("succeeded", Some(v.to_string()), None)
+                    } else {
+                        let err = v.get("stderr").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("script exited non-zero").to_string();
+                        ("failed", Some(v.to_string()), Some(err))
+                    }
+                }
                 Err((_, _, msg)) => ("failed", None, Some(msg)),
             }
         }
@@ -5190,20 +5265,13 @@ async fn handle_inbound_trigger(
     if !crate::autonomy::check_trigger_rate_limit(&trigger_id, trigger.rate_limit_per_min) {
         return api_error(StatusCode::TOO_MANY_REQUESTS, "trigger rate limit exceeded");
     }
+    // P0-1: Use centralized active grant unsealer (enforces !revoked, ms expiry, and scope="inbound_trigger");
+    // fail closed if a configured secret_grant_id is revoked/expired/missing!
     let secret_plain = if let Some(ref gid) = trigger.secret_grant_id {
-        state
-            .db
-            .get_vault_grant(gid.clone())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|g| {
-    state
-        .vault
-        .open_grant(&g.grant_id, &g.scope, &g.sealed())
-        .ok()
-        .and_then(|b| String::from_utf8(b.to_vec()).ok())
-})
+        match open_active_vault_grant(&state.db, &state.vault, gid, &["inbound_trigger"]).await {
+            Ok(s) => Some(s),
+            Err(_) => return api_error(StatusCode::UNAUTHORIZED, "trigger credential revoked or unavailable"),
+        }
     } else {
         None
     };

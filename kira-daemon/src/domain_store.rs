@@ -208,6 +208,15 @@ pub async fn execute_domain_tool(
             let target = str_arg(args, &["chat_id", "chatId", "thread_id", "threadId", "target", "id"])
                 .ok_or_else(|| "kira_thread_inspect requires chat_id or target".to_string())?;
             let resolved_id = resolve_thread_target(db, space_id, target).await?;
+            // P1-10: Verify target thread exists, belongs to authenticated `space_id`, and is not deleted!
+            let target_thread = db
+                .get_synced_thread(resolved_id.clone())
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("thread '{resolved_id}' not found in space '{space_id}'"))?;
+            if target_thread.space_id != space_id || target_thread.deleted {
+                return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
+            }
             let thread = db.get_synced_thread(resolved_id.clone()).await.map_err(|e| e.to_string())?;
             if let Some(ref t) = thread {
                 if t.space_id != space_id || t.deleted {
@@ -319,6 +328,15 @@ pub async fn execute_domain_tool(
             let text = str_arg(args, &["message", "prompt", "text", "question", "content"])
                 .ok_or_else(|| format!("{tool_name} requires message/prompt/text"))?;
             let resolved_id = resolve_thread_target(db, space_id, target).await?;
+            // P1-10: Verify target thread exists, belongs to authenticated `space_id`, and is not deleted!
+            let target_thread = db
+                .get_synced_thread(resolved_id.clone())
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("thread '{resolved_id}' not found in space '{space_id}'"))?;
+            if target_thread.space_id != space_id || target_thread.deleted {
+                return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
+            }
             let effort = normalize_effort(str_arg(args, &["effort", "thinking_effort", "thinkingEffort"]));
             let model_override = str_arg(args, &["model_query", "modelQuery", "model", "model_id", "modelId"]).map(ToString::to_string);
             let mid = new_id("msg");
@@ -360,6 +378,15 @@ pub async fn execute_domain_tool(
             let target = str_arg(args, &["chat_id", "chatId", "thread_id", "threadId", "target", "id"])
                 .ok_or_else(|| "kira_thread_update requires chat_id".to_string())?;
             let resolved_id = resolve_thread_target(db, space_id, target).await?;
+            // P1-10: Verify target thread exists, belongs to authenticated `space_id`, and is not deleted!
+            let target_thread = db
+                .get_synced_thread(resolved_id.clone())
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("thread '{resolved_id}' not found in space '{space_id}'"))?;
+            if target_thread.space_id != space_id || target_thread.deleted {
+                return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
+            }
             let mut row = db
                 .get_synced_thread(resolved_id.clone())
                 .await
@@ -405,6 +432,15 @@ pub async fn execute_domain_tool(
             let target = str_arg(args, &["chat_id", "chatId", "thread_id", "threadId", "target", "id"])
                 .ok_or_else(|| "kira_thread_delete requires chat_id".to_string())?;
             let resolved_id = resolve_thread_target(db, space_id, target).await?;
+            // P1-10: Verify target thread exists, belongs to authenticated `space_id`, and is not deleted!
+            let target_thread = db
+                .get_synced_thread(resolved_id.clone())
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("thread '{resolved_id}' not found in space '{space_id}'"))?;
+            if target_thread.space_id != space_id || target_thread.deleted {
+                return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
+            }
             if let Some(mut row) = db.get_synced_thread(resolved_id.clone()).await.map_err(|e| e.to_string())? {
                 if row.space_id != space_id || row.deleted {
                     return Err(format!("thread '{resolved_id}' not found in space '{space_id}'"));
@@ -952,24 +988,33 @@ pub fn default_headless_tool_specs(allowed_tools: Option<&[String]>) -> Vec<crat
         ("calendar_delete", "Delete a Calendar event and queue OS Calendar sync.", json!({"type":"object","properties":{"event_id":{"type":"string"}}})),
         ("tool_batch", "Execute multiple read-only or sequential tools in one step.", json!({"type":"object","properties":{"calls":{"type":"array","items":{"type":"object"}},"mode":{"type":"string"}}})),
     ];
-    // P0-2: Require explicit `allowed_tools` authorization for consequential headless tools
-    // (shell exec, script run/patch, routine mutations, outbound webhooks, thread orchestration).
-    const CONSEQUENTIAL_HEADLESS_TOOLS: &[&str] = &[
-        "daemon_workspace_exec",
-        "kira_script_patch",
-        "kira_script_run",
-        "daemon_routine_update",
-        "webhook_call",
-        "kira_thread_spawn",
-        "kira_thread_send",
-        "kira_thread_ask",
-        "kira_thread_update",
-        "kira_thread_delete",
+    // P0-2: Strict explicit read-only default headless allowlist! Every mutating tool (including
+    // calendar/notes/reminders/checklists/life-hub/memory/thread writes, exec, scripts, webhooks,
+    // routines) requires explicit `allowed_tools` authorization.
+    const DEFAULT_READ_ONLY_HEADLESS_TOOLS: &[&str] = &[
+        "daemon_host_status",
+        "daemon_fs_list",
+        "daemon_fs_read",
+        "kira_script_list",
+        "kira_script_inspect",
+        "daemon_schedule_list",
+        "daemon_logs_read",
+        "daemon_mcp_list",
+        "kira_thread_get_main",
+        "kira_thread_list_or_search",
+        "kira_thread_inspect",
+        "note_list",
+        "checklist_list",
+        "reminder_list",
+        "query_life_items",
+        "memory_search",
+        "calendar_read",
+        "tool_batch",
     ];
     all.into_iter()
         .filter(|(name, _, _)| match allowed_tools {
-            None => !CONSEQUENTIAL_HEADLESS_TOOLS.contains(name),
-            Some(list) if list.is_empty() => !CONSEQUENTIAL_HEADLESS_TOOLS.contains(name),
+            None => DEFAULT_READ_ONLY_HEADLESS_TOOLS.contains(name),
+            Some(list) if list.is_empty() => DEFAULT_READ_ONLY_HEADLESS_TOOLS.contains(name),
             Some(list) => list.iter().any(|a| a.eq_ignore_ascii_case(name) || a == "*"),
         })
         .map(|(name, desc, schema)| crate::turn_runner::TurnToolSpec {

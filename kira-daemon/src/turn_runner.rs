@@ -484,9 +484,16 @@ impl TurnRunner {
         effect_kind: Option<&str>,
         full_session: bool,
     ) {
-        let expires_at = now_unix_millis() + 30 * 60 * 1000;
+        let now_ms = now_unix_millis();
+        let expires_at = now_ms + 30 * 60 * 1000;
         if let Some(cid) = chat_id.map(str::trim).filter(|s| !s.is_empty()) {
             let mut map = self.session_chat_policies.write().await;
+            // P1-1: Drop expired session grants first so previously expired kinds are never silently refreshed!
+            if let Some(existing) = map.get(cid) {
+                if existing.2 <= now_ms {
+                    map.remove(cid);
+                }
+            }
             let entry = map
                 .entry(cid.to_string())
                 .or_insert_with(|| (false, HashSet::new(), expires_at));
@@ -2371,31 +2378,22 @@ impl TurnRunner {
             let secret_plain = if let Some(cid) = connector_id {
                 if let Some(conn) = autonomy_cfg.connectors.iter().find(|c| c.enabled && c.id.eq_ignore_ascii_case(cid)) {
                     if let Some(ref gid) = conn.secret_grant_id {
-                        // P0-1: Validate grant is active (not revoked, not expired) and scoped to connector/webhook!
-                        let now_s = now_unix_secs();
-                        self.db
-                            .get_vault_grant(gid.clone())
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|g| {
-                                let not_revoked = !g.revoked;
-                                let not_expired = g.expires_at.map(|exp| exp > now_s).unwrap_or(true);
-                                let valid_scope = g.scope == "connector" || g.scope == "webhook";
-                                if not_revoked && not_expired && valid_scope {
-                                    self.vault
-                                        .open_grant(&g.grant_id, &g.scope, &g.sealed())
-                                        .ok()
-                                        .and_then(|b| String::from_utf8(b.to_vec()).ok())
-                                } else {
-                                    None
-                                }
-                            })
+                        // P0-1: Centralized active grant validation (ms expiry, !revoked, scope check) — fail closed!
+                        match crate::server::open_active_vault_grant(&self.db, &self.vault, gid, &["connector", "webhook"]).await {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                return ExecutedToolOutput::err(
+                                    json!({ "status": "error", "ok": false, "error": "connector_grant_invalid", "message": e }).to_string(),
+                                );
+                            }
+                        }
                     } else {
                         None
                     }
                 } else {
-                    None
+                    return ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "connector_not_found", "message": format!("connector '{cid}' not found or disabled") }).to_string(),
+                    );
                 }
             } else {
                 None
@@ -2489,6 +2487,28 @@ impl TurnRunner {
                         | "calendar_delete"
                 );
             if prefer_daemon {
+                // P0-2: For headless/tainted turns, mutating synced-domain tools (calendar/notes/reminders/memory/threads)
+                // require explicit authorization in `allowed_tools` AND must respect workspace `readonly` policy!
+                let is_domain_write = is_mutating_batch_tool(tool_name);
+                if req.headless && is_domain_write {
+                    let explicitly_allowed = req
+                        .allowed_tools
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(tool_name) || a == "*");
+                    let autonomy = crate::autonomy::load_autonomy_config(&self.db).await;
+                    let is_readonly = !autonomy.full_autonomy && autonomy.routine_agent_policy == "readonly";
+                    if !explicitly_allowed || is_readonly {
+                        return ExecutedToolOutput::err(
+                            json!({
+                                "status": "error",
+                                "ok": false,
+                                "error": "headless_domain_write_denied",
+                                "message": format!("Tool '{tool_name}' requires explicit allowed_tools authorization and non-readonly routine policy in headless mode."),
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
                 // Recursion guardrail for `kira_thread_spawn` / `kira_thread_send` / `kira_thread_ask`.
                 if matches!(tool_name, "kira_thread_spawn" | "kira_thread_send" | "kira_thread_ask")
                     && req.spawn_depth >= req.max_thread_spawn_depth
@@ -3647,10 +3667,13 @@ impl TurnRunner {
                         || o.contains_key("target_thread")
                         || o.contains_key("targetThread")
                 };
+                let patch_obj = args.get("patch").and_then(Value::as_object);
                 let touches_guardrails = args.as_object().map(check_obj).unwrap_or(false)
-                    || args.get("patch").and_then(Value::as_object).map(check_obj).unwrap_or(false)
+                    || patch_obj.map(check_obj).unwrap_or(false)
                     || args.get("agentConfig").and_then(Value::as_object).map(check_obj).unwrap_or(false)
-                    || args.get("agent_config").and_then(Value::as_object).map(check_obj).unwrap_or(false);
+                    || args.get("agent_config").and_then(Value::as_object).map(check_obj).unwrap_or(false)
+                    || patch_obj.and_then(|p| p.get("agentConfig")).and_then(Value::as_object).map(check_obj).unwrap_or(false)
+                    || patch_obj.and_then(|p| p.get("agent_config")).and_then(Value::as_object).map(check_obj).unwrap_or(false);
                 if req.headless && touches_guardrails {
                     return Some(ExecutedToolOutput::err(
                         json!({
