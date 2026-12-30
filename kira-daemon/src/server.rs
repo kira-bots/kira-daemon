@@ -937,7 +937,7 @@ async fn dispatch_rpc(
                 })
                 .await;
             let secret_sha256 = hex::encode(sha2::Sha256::digest(secret_plain.as_bytes()));
-            let triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+            let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
             let rec = crate::autonomy::InboundTriggerRecord {
                 trigger_id: trigger_id.clone(),
                 label,
@@ -966,7 +966,7 @@ async fn dispatch_rpc(
         }
         "triggers.delete" => {
             let trigger_id = required_str_any(&params, &["triggerId", "trigger_id", "id"])?.to_string();
-            let triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+            let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
             let removed = triggers.remove(&trigger_id).is_some();
             crate::autonomy::save_inbound_triggers(&state.db, &triggers)
                 .await
