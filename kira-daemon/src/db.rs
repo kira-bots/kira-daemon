@@ -129,6 +129,7 @@ pub struct RoutinePatch {
     pub max_stored_runs: Option<i64>,
     pub noop_marker: Option<Option<String>>,
     pub one_shot_on_action: Option<bool>,
+    pub origin_chat_id: Option<Option<String>>,
 }
 
 pub fn default_routine_notify_policy() -> String {
@@ -325,6 +326,49 @@ pub struct RoutineAgentConfig {
     pub max_turns_per_hour: i64,
     #[serde(default = "default_max_thread_spawn_depth")]
     pub max_thread_spawn_depth: i64,
+    /// When true (default), passes structured event/script output JSON into the woken headless agent turn.
+    #[serde(default)]
+    pub pass_event_payload: Option<bool>,
+    /// Optional per-routine max steps guardrail for headless agent turns.
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+    /// Optional 24h cumulative token budget guardrail for headless agent turns.
+    #[serde(default)]
+    pub daily_token_budget: Option<i64>,
+    /// Optional 24h cumulative cost cap (USD) guardrail for headless agent turns.
+    #[serde(default)]
+    pub daily_cost_usd_cap: Option<f64>,
+    /// Scoped secret vault env bindings (`{ "ENV_VAR": "secret_name" }`) injected into script steps.
+    #[serde(default)]
+    pub secret_env_bindings: std::collections::BTreeMap<String, String>,
+    /// Consecutive failures before tripping the routine circuit breaker (default 3).
+    #[serde(default)]
+    pub circuit_breaker_threshold: Option<u32>,
+    /// Base circuit breaker cooldown duration in seconds (default 900 = 15 min).
+    #[serde(default)]
+    pub circuit_breaker_cooldown_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineCircuitState {
+    pub routine_id: String,
+    pub paused_reason: Option<String>,
+    pub cooldown_until_ms: Option<i64>,
+    pub consecutive_failures: i64,
+    pub circuit_notified: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineUsageStats {
+    pub total_tokens: i64,
+    pub total_cost_usd: f64,
+    pub last24h_tokens: i64,
+    pub last24h_cost_usd: f64,
+    pub total_turns: i64,
+    pub last24h_turns: i64,
 }
 
 fn default_action_mode() -> String {
@@ -769,6 +813,53 @@ enum DbCommand {
         chat_id: String,
         limit: i64,
         reply: oneshot::Sender<Result<Vec<ChatSyncEventRow>, DbError>>,
+    },
+    KvGet {
+        namespace: String,
+        key: String,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<Option<(String, Option<i64>, i64)>, DbError>>,
+    },
+    KvSet {
+        namespace: String,
+        key: String,
+        value_json: String,
+        expires_at: Option<i64>,
+        updated_at: i64,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    KvDelete {
+        namespace: String,
+        key: String,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    KvList {
+        namespace: Option<String>,
+        prefix: Option<String>,
+        now_ms: i64,
+        limit: i64,
+        reply: oneshot::Sender<Result<Vec<(String, String, String, Option<i64>, i64)>, DbError>>,
+    },
+    GetRoutineCircuitState {
+        routine_id: String,
+        reply: oneshot::Sender<Result<Option<RoutineCircuitState>, DbError>>,
+    },
+    UpsertRoutineCircuitState {
+        state: RoutineCircuitState,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    RecordRoutineUsage {
+        routine_id: String,
+        turn_id: String,
+        tokens_used: i64,
+        cost_usd: f64,
+        created_at: i64,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    GetRoutineUsageStats {
+        routine_id: String,
+        since_24h_ms: i64,
+        reply: oneshot::Sender<Result<RoutineUsageStats, DbError>>,
     },
 }
 
@@ -1625,6 +1716,114 @@ impl DaemonDb {
         })
         .await
     }
+
+    pub async fn kv_get(
+        &self,
+        namespace: String,
+        key: String,
+        now_ms: i64,
+    ) -> Result<Option<(String, Option<i64>, i64)>, DbError> {
+        self.call(|reply| DbCommand::KvGet {
+            namespace,
+            key,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn kv_set(
+        &self,
+        namespace: String,
+        key: String,
+        value_json: String,
+        expires_at: Option<i64>,
+        updated_at: i64,
+    ) -> Result<(), DbError> {
+        self.call(|reply| DbCommand::KvSet {
+            namespace,
+            key,
+            value_json,
+            expires_at,
+            updated_at,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn kv_delete(&self, namespace: String, key: String) -> Result<bool, DbError> {
+        self.call(|reply| DbCommand::KvDelete {
+            namespace,
+            key,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn kv_list(
+        &self,
+        namespace: Option<String>,
+        prefix: Option<String>,
+        now_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, Option<i64>, i64)>, DbError> {
+        self.call(|reply| DbCommand::KvList {
+            namespace,
+            prefix,
+            now_ms,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn get_routine_circuit_state(
+        &self,
+        routine_id: String,
+    ) -> Result<Option<RoutineCircuitState>, DbError> {
+        self.call(|reply| DbCommand::GetRoutineCircuitState { routine_id, reply })
+            .await
+    }
+
+    pub async fn upsert_routine_circuit_state(
+        &self,
+        state: RoutineCircuitState,
+    ) -> Result<(), DbError> {
+        self.call(|reply| DbCommand::UpsertRoutineCircuitState { state, reply })
+            .await
+    }
+
+    pub async fn record_routine_usage(
+        &self,
+        routine_id: String,
+        turn_id: String,
+        tokens_used: i64,
+        cost_usd: f64,
+        created_at: i64,
+    ) -> Result<(), DbError> {
+        self.call(|reply| DbCommand::RecordRoutineUsage {
+            routine_id,
+            turn_id,
+            tokens_used,
+            cost_usd,
+            created_at,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn get_routine_usage_stats(
+        &self,
+        routine_id: String,
+        since_24h_ms: i64,
+    ) -> Result<RoutineUsageStats, DbError> {
+        self.call(|reply| DbCommand::GetRoutineUsageStats {
+            routine_id,
+            since_24h_ms,
+            reply,
+        })
+        .await
+    }
 }
 
 fn configure_and_migrate(
@@ -1902,7 +2101,36 @@ fn configure_and_migrate(
             PRIMARY KEY (domain, item_id)
         );
         CREATE INDEX IF NOT EXISTS idx_synced_domain_cursor ON synced_domain_items(sync_cursor);
-        CREATE INDEX IF NOT EXISTS idx_synced_domain_lookup ON synced_domain_items(domain, space_id, deleted);",
+        CREATE INDEX IF NOT EXISTS idx_synced_domain_lookup ON synced_domain_items(domain, space_id, deleted);
+
+        CREATE TABLE IF NOT EXISTS daemon_kv (
+            namespace TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value_json TEXT NOT NULL,
+            expires_at INTEGER,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (namespace, key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_daemon_kv_exp ON daemon_kv(expires_at);
+
+        CREATE TABLE IF NOT EXISTS routine_circuit_state (
+            routine_id TEXT PRIMARY KEY NOT NULL REFERENCES routines(routine_id) ON DELETE CASCADE,
+            paused_reason TEXT,
+            cooldown_until_ms INTEGER,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            circuit_notified INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS routine_usage_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            routine_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            tokens_used INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_routine_usage_log_rt ON routine_usage_log(routine_id, created_at DESC);",
     )?;
 
     // Part A #7 one-time idempotent migration: historical step_limit_reached turns must be `paused`
@@ -2344,6 +2572,10 @@ fn handle_command(
                     Some(v) => (1i64, v),
                     None => (0i64, None),
                 };
+                let (update_origin_chat, origin_chat_val) = match patch.origin_chat_id {
+                    Some(v) => (1i64, v),
+                    None => (0i64, None),
+                };
                 let changed = conn.execute(
                     "UPDATE routines
                      SET name = COALESCE(?1, name),
@@ -2356,8 +2588,9 @@ fn handle_command(
                          max_stored_runs = COALESCE(?8, max_stored_runs),
                          noop_marker = CASE WHEN ?9 = 1 THEN ?10 ELSE noop_marker END,
                          one_shot_on_action = COALESCE(?11, one_shot_on_action),
-                         updated_at = ?12
-                     WHERE routine_id = ?13",
+                         origin_chat_id = CASE WHEN ?12 = 1 THEN ?13 ELSE origin_chat_id END,
+                         updated_at = ?14
+                     WHERE routine_id = ?15",
                     params![
                         patch.name,
                         patch.cron_expr,
@@ -2370,6 +2603,8 @@ fn handle_command(
                         update_noop_marker,
                         noop_marker_val,
                         one_shot_int,
+                        update_origin_chat,
+                        origin_chat_val,
                         updated_at,
                         routine_id,
                     ],
@@ -3944,6 +4179,228 @@ fn handle_command(
                 }
                 rows.reverse();
                 Ok(rows)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::KvGet {
+            namespace,
+            key,
+            now_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<Option<(String, Option<i64>, i64)>, DbError> {
+                let row: Option<(String, Option<i64>, i64)> = conn
+                    .query_row(
+                        "SELECT value_json, expires_at, updated_at FROM daemon_kv WHERE namespace = ?1 AND key = ?2",
+                        params![namespace, key],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((val, exp, upd)) = row {
+                    if exp.map(|e| e <= now_ms).unwrap_or(false) {
+                        let _ = conn.execute(
+                            "DELETE FROM daemon_kv WHERE namespace = ?1 AND key = ?2",
+                            params![namespace, key],
+                        );
+                        return Ok(None);
+                    }
+                    Ok(Some((val, exp, upd)))
+                } else {
+                    Ok(None)
+                }
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::KvSet {
+            namespace,
+            key,
+            value_json,
+            expires_at,
+            updated_at,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO daemon_kv (namespace, key, value_json, expires_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(namespace, key) DO UPDATE SET
+                       value_json = excluded.value_json,
+                       expires_at = excluded.expires_at,
+                       updated_at = excluded.updated_at",
+                    params![namespace, key, value_json, expires_at, updated_at],
+                )
+                .map(|_| ())
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
+        DbCommand::KvDelete {
+            namespace,
+            key,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "DELETE FROM daemon_kv WHERE namespace = ?1 AND key = ?2",
+                    params![namespace, key],
+                )
+                .map(|n| n > 0)
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
+        DbCommand::KvList {
+            namespace,
+            prefix,
+            now_ms,
+            limit,
+            reply,
+        } => {
+            let clamped = limit.clamp(1, 500);
+            let res = (|| -> Result<Vec<(String, String, String, Option<i64>, i64)>, DbError> {
+                let _ = conn.execute(
+                    "DELETE FROM daemon_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                    params![now_ms],
+                );
+                let mut out = Vec::new();
+                let like_pat = prefix.map(|p| format!("{p}%"));
+                match (namespace, like_pat) {
+                    (Some(ns), Some(pat)) => {
+                        let mut stmt = conn.prepare(
+                            "SELECT namespace, key, value_json, expires_at, updated_at FROM daemon_kv
+                             WHERE namespace = ?1 AND key LIKE ?2 ORDER BY key ASC LIMIT ?3",
+                        )?;
+                        for r in stmt.query_map(params![ns, pat, clamped], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                        })? {
+                            out.push(r?);
+                        }
+                    }
+                    (Some(ns), None) => {
+                        let mut stmt = conn.prepare(
+                            "SELECT namespace, key, value_json, expires_at, updated_at FROM daemon_kv
+                             WHERE namespace = ?1 ORDER BY key ASC LIMIT ?2",
+                        )?;
+                        for r in stmt.query_map(params![ns, clamped], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                        })? {
+                            out.push(r?);
+                        }
+                    }
+                    (None, Some(pat)) => {
+                        let mut stmt = conn.prepare(
+                            "SELECT namespace, key, value_json, expires_at, updated_at FROM daemon_kv
+                             WHERE key LIKE ?1 ORDER BY namespace ASC, key ASC LIMIT ?2",
+                        )?;
+                        for r in stmt.query_map(params![pat, clamped], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                        })? {
+                            out.push(r?);
+                        }
+                    }
+                    (None, None) => {
+                        let mut stmt = conn.prepare(
+                            "SELECT namespace, key, value_json, expires_at, updated_at FROM daemon_kv
+                             ORDER BY namespace ASC, key ASC LIMIT ?1",
+                        )?;
+                        for r in stmt.query_map(params![clamped], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                        })? {
+                            out.push(r?);
+                        }
+                    }
+                }
+                Ok(out)
+            })();
+            let _ = reply.send(res);
+        }
+        DbCommand::GetRoutineCircuitState { routine_id, reply } => {
+            let res = conn
+                .query_row(
+                    "SELECT routine_id, paused_reason, cooldown_until_ms, consecutive_failures, circuit_notified, updated_at
+                     FROM routine_circuit_state WHERE routine_id = ?1",
+                    params![routine_id],
+                    |r| {
+                        Ok(RoutineCircuitState {
+                            routine_id: r.get(0)?,
+                            paused_reason: r.get(1)?,
+                            cooldown_until_ms: r.get(2)?,
+                            consecutive_failures: r.get(3)?,
+                            circuit_notified: r.get::<_, i64>(4)? != 0,
+                            updated_at: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
+        DbCommand::UpsertRoutineCircuitState { state, reply } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO routine_circuit_state (routine_id, paused_reason, cooldown_until_ms, consecutive_failures, circuit_notified, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(routine_id) DO UPDATE SET
+                       paused_reason = excluded.paused_reason,
+                       cooldown_until_ms = excluded.cooldown_until_ms,
+                       consecutive_failures = excluded.consecutive_failures,
+                       circuit_notified = excluded.circuit_notified,
+                       updated_at = excluded.updated_at",
+                    params![
+                        state.routine_id,
+                        state.paused_reason,
+                        state.cooldown_until_ms,
+                        state.consecutive_failures,
+                        if state.circuit_notified { 1i64 } else { 0i64 },
+                        state.updated_at,
+                    ],
+                )
+                .map(|_| ())
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
+        DbCommand::RecordRoutineUsage {
+            routine_id,
+            turn_id,
+            tokens_used,
+            cost_usd,
+            created_at,
+            reply,
+        } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO routine_usage_log (routine_id, turn_id, tokens_used, cost_usd, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![routine_id, turn_id, tokens_used, cost_usd, created_at],
+                )
+                .map(|_| ())
+                .map_err(DbError::from);
+            let _ = reply.send(res);
+        }
+        DbCommand::GetRoutineUsageStats {
+            routine_id,
+            since_24h_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<RoutineUsageStats, DbError> {
+                let (total_tokens, total_cost_usd, total_turns): (i64, f64, i64) = conn.query_row(
+                    "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(cost_usd), 0.0), COUNT(*)
+                     FROM routine_usage_log WHERE routine_id = ?1",
+                    params![routine_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                let (last24h_tokens, last24h_cost_usd, last24h_turns): (i64, f64, i64) = conn.query_row(
+                    "SELECT COALESCE(SUM(tokens_used), 0), COALESCE(SUM(cost_usd), 0.0), COUNT(*)
+                     FROM routine_usage_log WHERE routine_id = ?1 AND created_at >= ?2",
+                    params![routine_id, since_24h_ms],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                Ok(RoutineUsageStats {
+                    total_tokens,
+                    total_cost_usd,
+                    last24h_tokens,
+                    last24h_cost_usd,
+                    total_turns,
+                    last24h_turns,
+                })
             })();
             let _ = reply.send(res);
         }

@@ -431,6 +431,7 @@ pub struct TurnRunner {
     /// Chat-scoped temporary approvals: `chat_id -> (full_session, allowed_kinds, expires_at_ms)` (P1-1: 30-min TTL).
     session_chat_policies: Arc<RwLock<HashMap<String, (bool, HashSet<String>, i64)>>>,
     browser_idempotency: Arc<Mutex<HashMap<String, (i64, Value)>>>,
+    loopback_ctx: std::sync::OnceLock<(u16, String)>,
 }
 
 impl TurnRunner {
@@ -471,7 +472,12 @@ impl TurnRunner {
             turns: Arc::new(RwLock::new(HashMap::new())),
             session_chat_policies: Arc::new(RwLock::new(HashMap::new())),
             browser_idempotency: Arc::new(Mutex::new(HashMap::new())),
+            loopback_ctx: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn set_loopback_context(&self, bind_port: u16, token: String) {
+        let _ = self.loopback_ctx.set((bind_port, token));
     }
 
     /// Grants session-scoped auto-approval for a turn or chat (used by the 1-tap
@@ -1777,6 +1783,22 @@ impl TurnRunner {
                 can_continue,
             })
             .await;
+
+        // 2.G: Record per-routine cumulative & 24h token usage + estimated cost_usd.
+        if let Some(ref rid) = req.routine_id {
+            if let Ok(u) = serde_json::from_str::<Value>(&usage_json) {
+                let inp = u.get("inputTokens").and_then(Value::as_i64).unwrap_or(0);
+                let cached = u.get("cachedTokens").and_then(Value::as_i64).unwrap_or(0);
+                let out_t = u.get("outputTokens").and_then(Value::as_i64).unwrap_or(0);
+                let total_toks = inp.saturating_add(out_t);
+                let uncached = inp.saturating_sub(cached).max(0) as f64;
+                let cost_usd = (uncached * 1.25e-6) + ((cached as f64) * 1.25e-7) + ((out_t as f64) * 5.0e-6);
+                let _ = self
+                    .db
+                    .record_routine_usage(rid.clone(), req.turn_id.clone(), total_toks, cost_usd, finished_at)
+                    .await;
+            }
+        }
 
         let sync_text = if !final_reply.trim().is_empty() {
             final_reply.clone()
@@ -3113,8 +3135,15 @@ impl TurnRunner {
                     .get("timeout_secs")
                     .or_else(|| args.get("timeoutSecs"))
                     .and_then(Value::as_u64)
-                    .unwrap_or(45)
-                    .clamp(1, 180);
+                    .unwrap_or(60)
+                    .clamp(1, 600);
+                if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
+                    self.mark_turn_tainted(live, tool_name).await;
+                    let bg_res = crate::workflow_kit::BackgroundExecManager::global()
+                        .start_job(cmd_str.to_string(), cwd.clone(), timeout_secs)
+                        .await;
+                    return Some(map_res(bg_res, true));
+                }
                 let mut cmd = tokio::process::Command::new("/bin/sh");
                 cmd.arg("-lc")
                     .arg(cmd_str)
@@ -3528,9 +3557,22 @@ impl TurnRunner {
                     .or_else(|| args.get("timeoutSecs"))
                     .and_then(Value::as_u64)
                     .unwrap_or(30)
-                    .clamp(1, 120);
+                    .clamp(1, 300);
                 self.mark_turn_tainted(live, tool_name).await;
-                let res = crate::server::run_saved_script_on_db(&self.db, script_id, &script_args, timeout_secs).await;
+                let lb = self.loopback_ctx.get();
+                let res = crate::server::run_saved_script_with_context(
+                    &self.db,
+                    Some(&self.vault),
+                    Some(&self.data_dir),
+                    lb.map(|(p, _)| *p),
+                    lb.map(|(_, t)| t.as_str()),
+                    req.routine_id.as_deref(),
+                    None,
+                    script_id,
+                    &script_args,
+                    timeout_secs,
+                )
+                .await;
                 let run_ok = res
                     .as_ref()
                     .ok()
@@ -3735,14 +3777,7 @@ impl TurnRunner {
                 Some(map_res(crate::server::handle_routines_update(&self.db, args).await, false))
             }
             "daemon_routine_list" | "daemon_schedule_list" => {
-                match self.db.list_routines(false).await {
-                    Ok(rows) => Some(ExecutedToolOutput::ok(
-                        json!({ "status": "ok", "routines": rows, "executionHost": "daemon_in_process" }).to_string(),
-                    )),
-                    Err(e) => Some(ExecutedToolOutput::err(
-                        json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
-                    )),
-                }
+                Some(map_res(crate::server::handle_routines_list_enriched(&self.db).await, false))
             }
             "daemon_routine_control" => {
                 let routine_id = args
@@ -3896,6 +3931,365 @@ impl TurnRunner {
             }
             "daemon_logs_read" => Some(map_res(crate::server::handle_logs_read(&self.db, args).await, false)),
             "kira_thread_inspect" => Some(map_res(crate::server::handle_threads_inspect(&self.db, args).await, false)),
+            "daemon_fs_write" => {
+                let (decision, _) = self
+                    .resolve_action_policy(req, live, "exec", "daemon.fs_write", is_tainted)
+                    .await;
+                if decision == "deny" {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "fs_write_readonly" }).to_string(),
+                    ));
+                }
+                if decision == "ask" {
+                    let p = args.get("path").and_then(Value::as_str).unwrap_or("file");
+                    return Some(
+                        self.request_hitl_approval(
+                            req, call_id, live, "fswr", "daemon.fs_write", tool_name,
+                            format!("fs.write ({p})"),
+                            format!("Approve writing workspace file `{p}`?"),
+                            json!({ "turnId": req.turn_id, "chatId": req.chat_id, "spaceId": req.space_id, "params": args }),
+                            args,
+                        )
+                        .await,
+                    );
+                }
+                Some(map_res(crate::workflow_kit::handle_fs_write(&self.data_dir, args).await, false))
+            }
+            "daemon_fs_patch" => {
+                let is_dry = args.get("dry_run").or_else(|| args.get("dryRun")).and_then(Value::as_bool).unwrap_or(false);
+                if !is_dry {
+                    let (decision, _) = self
+                        .resolve_action_policy(req, live, "exec", "daemon.fs_patch", is_tainted)
+                        .await;
+                    if decision == "deny" {
+                        return Some(ExecutedToolOutput::err(
+                            json!({ "status": "error", "ok": false, "error": "fs_patch_readonly" }).to_string(),
+                        ));
+                    }
+                    if decision == "ask" {
+                        let p = args.get("path").and_then(Value::as_str).unwrap_or("file");
+                        return Some(
+                            self.request_hitl_approval(
+                                req, call_id, live, "fspatch", "daemon.fs_patch", tool_name,
+                                format!("fs.patch ({p})"),
+                                format!("Approve patching workspace file `{p}`?"),
+                                json!({ "turnId": req.turn_id, "chatId": req.chat_id, "spaceId": req.space_id, "params": args }),
+                                args,
+                            )
+                            .await,
+                        );
+                    }
+                }
+                Some(map_res(crate::workflow_kit::handle_fs_patch(&self.data_dir, args).await, false))
+            }
+            "daemon_exec_status" => Some(map_res(
+                crate::workflow_kit::BackgroundExecManager::global().handle_status(args).await,
+                false,
+            )),
+            "daemon_kv_get" => Some(map_res(crate::workflow_kit::handle_kv_get(&self.db, args).await, false)),
+            "daemon_kv_set" => Some(map_res(crate::workflow_kit::handle_kv_set(&self.db, args).await, false)),
+            "daemon_kv_delete" => Some(map_res(crate::workflow_kit::handle_kv_delete(&self.db, args).await, false)),
+            "daemon_kv_list" => Some(map_res(crate::workflow_kit::handle_kv_list(&self.db, args).await, false)),
+            "daemon_secret_list" => Some(map_res(crate::workflow_kit::handle_secrets_list(&self.db, args).await, false)),
+            "daemon_secret_set" => Some(map_res(
+                crate::workflow_kit::handle_secrets_set(&self.db, &self.vault, args).await,
+                false,
+            )),
+            "daemon_secret_delete" => Some(map_res(
+                crate::workflow_kit::handle_secrets_delete(&self.db, args).await,
+                false,
+            )),
+            "daemon_connector_list" => Some(map_res(crate::workflow_kit::handle_connectors_list(&self.db).await, false)),
+            "daemon_connector_upsert" => Some(map_res(
+                crate::workflow_kit::handle_connectors_upsert(&self.db, &self.vault, args).await,
+                false,
+            )),
+            "daemon_connector_delete" => Some(map_res(
+                crate::workflow_kit::handle_connectors_delete(&self.db, args).await,
+                false,
+            )),
+            "daemon_connector_test" => Some(map_res(
+                crate::workflow_kit::handle_connectors_test(&self.db, args).await,
+                true,
+            )),
+            "daemon_trigger_list" => {
+                let triggers = crate::autonomy::load_inbound_triggers(&self.db).await;
+                let items: Vec<Value> = triggers
+                    .values()
+                    .map(|t| {
+                        json!({
+                            "triggerId": t.trigger_id,
+                            "label": t.label,
+                            "routineId": t.routine_id,
+                            "authMode": t.auth_mode,
+                            "rateLimitPerMin": t.rate_limit_per_min,
+                            "allowedSenders": t.allowed_senders,
+                            "enabled": t.enabled,
+                            "createdAt": t.created_at,
+                            "lastFiredAt": t.last_fired_at,
+                            "fireCount": t.fire_count,
+                        })
+                    })
+                    .collect();
+                Some(ExecutedToolOutput::ok(
+                    json!({ "status": "ok", "ok": true, "triggers": items, "count": items.len(), "executionHost": "daemon_in_process" }).to_string(),
+                ))
+            }
+            "daemon_trigger_create" | "daemon_trigger_update" => {
+                let is_update = tool_name == "daemon_trigger_update";
+                let mut triggers = crate::autonomy::load_inbound_triggers(&self.db).await;
+                let trigger_id = args
+                    .get("trigger_id")
+                    .or_else(|| args.get("triggerId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("trig_{}", crate::crypto::random_hex(6)));
+                let existing = triggers.get(&trigger_id).cloned();
+                if is_update && existing.is_none() {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "not_found", "message": format!("unknown trigger '{trigger_id}'") }).to_string(),
+                    ));
+                }
+                let routine_id = args
+                    .get("routine_id")
+                    .or_else(|| args.get("routineId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| existing.as_ref().map(|e| e.routine_id.clone()));
+                let Some(routine_id) = routine_id else {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "routine_id is required" }).to_string(),
+                    ));
+                };
+                let label = args
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| existing.as_ref().map(|e| e.label.clone()))
+                    .unwrap_or_else(|| trigger_id.clone());
+                let auth_mode = args
+                    .get("auth_mode")
+                    .or_else(|| args.get("authMode"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| existing.as_ref().map(|e| e.auth_mode.clone()))
+                    .unwrap_or_else(|| "both".to_string());
+                let rate_limit = args
+                    .get("rate_limit_per_min")
+                    .or_else(|| args.get("rateLimitPerMin"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v.clamp(1, 600) as u32)
+                    .or_else(|| existing.as_ref().map(|e| e.rate_limit_per_min))
+                    .unwrap_or(30);
+                let enabled = args
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .or_else(|| existing.as_ref().map(|e| e.enabled))
+                    .unwrap_or(true);
+                let allowed_senders: Vec<String> = args
+                    .get("allowed_senders")
+                    .or_else(|| args.get("allowedSenders"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                    .or_else(|| existing.as_ref().map(|e| e.allowed_senders.clone()))
+                    .unwrap_or_default();
+                let mut secret_sha256 = existing.as_ref().and_then(|e| e.secret_sha256.clone());
+                let mut secret_grant_id = existing.as_ref().and_then(|e| e.secret_grant_id.clone());
+                let mut created_secret: Option<String> = None;
+                let explicit_secret = args
+                    .get("secret")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if !is_update || explicit_secret.is_some() {
+                    let sec = explicit_secret.unwrap_or_else(|| crate::crypto::random_hex(24));
+                    let gid = format!("trig_{}", crate::crypto::random_hex(8));
+                    if let Ok(sealed) = self.vault.seal_grant(&gid, "inbound_trigger", sec.as_bytes()) {
+                        let _ = self
+                            .db
+                            .upsert_vault_grant(crate::db::VaultGrantRow {
+                                grant_id: gid.clone(),
+                                scope: "inbound_trigger".to_string(),
+                                label: format!("trigger:{trigger_id}"),
+                                provider_or_server: trigger_id.clone(),
+                                nonce_hex: sealed.nonce_hex,
+                                ciphertext_b64: sealed.ciphertext_b64,
+                                expires_at: None,
+                                created_at: now_unix_millis(),
+                                revoked: false,
+                            })
+                            .await;
+                        use sha2::Digest;
+                        secret_sha256 = Some(hex::encode(sha2::Sha256::digest(sec.as_bytes())));
+                        secret_grant_id = Some(gid);
+                        created_secret = Some(sec);
+                    }
+                }
+                triggers.insert(
+                    trigger_id.clone(),
+                    crate::autonomy::InboundTriggerRecord {
+                        trigger_id: trigger_id.clone(),
+                        label: label.clone(),
+                        routine_id: routine_id.clone(),
+                        auth_mode: auth_mode.clone(),
+                        secret_sha256,
+                        secret_grant_id,
+                        rate_limit_per_min: rate_limit,
+                        allowed_senders,
+                        enabled,
+                        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(now_unix_millis),
+                        last_fired_at: existing.as_ref().and_then(|e| e.last_fired_at),
+                        fire_count: existing.as_ref().map(|e| e.fire_count).unwrap_or(0),
+                    },
+                );
+                let _ = crate::autonomy::save_inbound_triggers(&self.db, &triggers).await;
+                let mut resp = json!({
+                    "status": "ok",
+                    "ok": true,
+                    "triggerId": trigger_id,
+                    "routineId": routine_id,
+                    "label": label,
+                    "enabled": enabled,
+                    "endpointPath": format!("/v1/triggers/{trigger_id}"),
+                    "executionHost": "daemon_in_process",
+                });
+                if let Some(s) = created_secret {
+                    resp["secret"] = json!(s);
+                }
+                Some(ExecutedToolOutput::ok(resp.to_string()))
+            }
+            "daemon_trigger_delete" => {
+                let trigger_id = args
+                    .get("trigger_id")
+                    .or_else(|| args.get("triggerId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut triggers = crate::autonomy::load_inbound_triggers(&self.db).await;
+                let deleted = triggers.remove(&trigger_id).is_some();
+                let _ = crate::autonomy::save_inbound_triggers(&self.db, &triggers).await;
+                Some(ExecutedToolOutput::ok(
+                    json!({ "status": "ok", "ok": true, "deleted": deleted, "triggerId": trigger_id, "executionHost": "daemon_in_process" }).to_string(),
+                ))
+            }
+            "daemon_mcp_add" | "daemon_mcp_update" => {
+                let server_id = args
+                    .get("server_id")
+                    .or_else(|| args.get("serverId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if server_id.is_empty() {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "server_id is required" }).to_string(),
+                    ));
+                }
+                let existing = self.db.list_mcp_servers().await.unwrap_or_default().into_iter().find(|s| s.server_id == server_id);
+                if tool_name == "daemon_mcp_update" && existing.is_none() {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "not_found", "message": format!("unknown MCP server '{server_id}'") }).to_string(),
+                    ));
+                }
+                let now = now_unix_millis();
+                let row = crate::db::HostedMcpServerRow {
+                    server_id: server_id.clone(),
+                    label: args.get("label").and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().map(|e| e.label.clone())).unwrap_or_else(|| server_id.clone()),
+                    transport: args.get("transport").and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().map(|e| e.transport.clone())).unwrap_or_else(|| "stdio".to_string()),
+                    command: args.get("command").and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().map(|e| e.command.clone())).unwrap_or_default(),
+                    args_json: args.get("args").map(|v| v.to_string()).or_else(|| existing.as_ref().map(|e| e.args_json.clone())).unwrap_or_else(|| "[]".to_string()),
+                    cwd: args.get("cwd").and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().map(|e| e.cwd.clone())).unwrap_or_else(|| ".".to_string()),
+                    env_grant_id: args.get("env_grant_id").or_else(|| args.get("envGrantId")).and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().and_then(|e| e.env_grant_id.clone())),
+                    remote_url: args.get("remote_url").or_else(|| args.get("remoteUrl")).or_else(|| args.get("url")).and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().and_then(|e| e.remote_url.clone())),
+                    enabled: args.get("enabled").and_then(Value::as_bool).or_else(|| existing.as_ref().map(|e| e.enabled)).unwrap_or(true),
+                    consecutive_failures: 0,
+                    circuit_open: false,
+                    created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+                    updated_at: now,
+                };
+                match self.db.upsert_mcp_server(row).await {
+                    Ok(()) => {
+                        self.mcp.stop_server(&server_id).await;
+                        Some(ExecutedToolOutput::ok(
+                            json!({ "status": "ok", "ok": true, "serverId": server_id, "saved": true, "executionHost": "daemon_in_process" }).to_string(),
+                        ))
+                    }
+                    Err(e) => Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
+                    )),
+                }
+            }
+            "daemon_mcp_remove" => {
+                let server_id = args
+                    .get("server_id")
+                    .or_else(|| args.get("serverId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                self.mcp.stop_server(&server_id).await;
+                let deleted = self.db.delete_mcp_server(server_id.clone()).await.unwrap_or(false);
+                Some(ExecutedToolOutput::ok(
+                    json!({ "status": "ok", "ok": true, "serverId": server_id, "deleted": deleted, "executionHost": "daemon_in_process" }).to_string(),
+                ))
+            }
+            "daemon_mcp_status" => {
+                let filter_id = args
+                    .get("server_id")
+                    .or_else(|| args.get("serverId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let probe = args.get("probe").and_then(Value::as_bool).unwrap_or(false);
+                let rows = self.db.list_mcp_servers().await.unwrap_or_default();
+                let mut out = Vec::new();
+                for s in rows {
+                    if let Some(want) = filter_id {
+                        if s.server_id != want {
+                            continue;
+                        }
+                    }
+                    let mut item = json!({
+                        "serverId": s.server_id,
+                        "label": s.label,
+                        "transport": s.transport,
+                        "enabled": s.enabled,
+                        "remoteUrl": s.remote_url,
+                        "command": s.command,
+                        "circuitOpen": s.circuit_open,
+                        "consecutiveFailures": s.consecutive_failures,
+                    });
+                    if probe && s.enabled {
+                        match self.mcp.list_tools(&s.server_id).await {
+                            Ok(tools) => {
+                                item["probeOk"] = json!(true);
+                                item["toolCount"] = json!(tools.len());
+                            }
+                            Err(e) => {
+                                item["probeOk"] = json!(false);
+                                item["probeError"] = json!(crate::server::redact_forensic_text(&e.to_string()));
+                            }
+                        }
+                    }
+                    out.push(item);
+                }
+                Some(ExecutedToolOutput::ok(
+                    json!({ "status": "ok", "ok": true, "servers": out, "count": out.len(), "executionHost": "daemon_in_process" }).to_string(),
+                ))
+            }
             _ => None,
         }
     }
@@ -4954,6 +5348,13 @@ fn is_mutating_batch_tool(tool_name: &str) -> bool {
             | "daemon_schedule_list"
             | "daemon_routine_list"
             | "daemon_mcp_list"
+            | "daemon_mcp_status"
+            | "daemon_trigger_list"
+            | "daemon_connector_list"
+            | "daemon_secret_list"
+            | "daemon_kv_get"
+            | "daemon_kv_list"
+            | "daemon_exec_status"
             | "kira_script_list"
             | "kira_script_inspect"
             | "browser_snapshot"

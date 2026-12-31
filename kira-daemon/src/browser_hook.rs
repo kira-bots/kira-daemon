@@ -84,6 +84,7 @@ impl DaemonBrowserHandler for KiraCdpBrowserHandler {
         if discover_chrome_binary(None).is_some() {
             vec![
                 "browser.cdp".to_string(),
+                "browser.extended".to_string(),
                 "browser.hitl".to_string(),
                 "browser.screencast".to_string(),
             ]
