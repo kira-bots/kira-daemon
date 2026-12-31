@@ -290,7 +290,7 @@ Wants=network-online.target
 Type=simple
 ${SYSTEMD_USER_LINES}
 ExecStart=$BIN_PATH serve --bind $KIRA_BIND --data-dir $KIRA_DATA_DIR${SERVE_SAN_ARGS:+ $SERVE_SAN_ARGS}
-Restart=on-failure
+Restart=always
 RestartSec=3
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -315,7 +315,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=$BIN_PATH serve --bind $KIRA_BIND --data-dir $KIRA_DATA_DIR${SERVE_SAN_ARGS:+ $SERVE_SAN_ARGS}
-Restart=on-failure
+Restart=always
 RestartSec=3
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -330,11 +330,87 @@ EOF
   systemctl --user enable --now kira-daemon.service
   echo "Installed hardened systemd user service: kira-daemon.service"
 else
-  echo ""
-  echo "systemd is not active here. Start kira-daemon with:"
-  echo "  $BIN_PATH serve --bind $KIRA_BIND --data-dir $KIRA_DATA_DIR${SERVE_SAN_ARGS:+ $SERVE_SAN_ARGS}"
-  echo "Or run in the background:"
-  echo "  nohup $BIN_PATH serve --bind $KIRA_BIND --data-dir $KIRA_DATA_DIR${SERVE_SAN_ARGS:+ $SERVE_SAN_ARGS} > $KIRA_DATA_DIR/daemon.log 2>&1 &"
+  # Non-systemd Linux container/microVM (e.g. Oblien, Docker, WSL):
+  # Install an idempotent flock-guarded supervisor so kira-daemon auto-restarts on exit/crash
+  # and wire available boot/login hooks (SysVinit rc.d, /etc/profile.d, @reboot cron, systemd unit file).
+  SUPERVISE_BIN="$BIN_DIR/kira-daemon-supervise"
+  cat > "$SUPERVISE_BIN" <<EOF
+#!/bin/sh
+# Idempotent singleton supervisor for kira-daemon (auto-restarts on exit/crash/OTA).
+set -eu
+DATA_DIR="$KIRA_DATA_DIR"
+BIN="$BIN_PATH"
+BIND="$KIRA_BIND"
+EXTRA_ARGS="${SERVE_SAN_ARGS:-}"
+LOCK_FILE="\$DATA_DIR/supervisor.lock"
+mkdir -p "\$DATA_DIR"
+chmod 700 "\$DATA_DIR"
+if [ "\${1:-}" != "--foreground" ]; then
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "\$0" --foreground </dev/null >>"\$DATA_DIR/daemon.log" 2>&1 &
+  else
+    nohup "\$0" --foreground </dev/null >>"\$DATA_DIR/daemon.log" 2>&1 &
+  fi
+  exit 0
+fi
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"\$LOCK_FILE"
+  flock -n 9 || exit 0
+fi
+echo "\$\$" > "\$DATA_DIR/supervisor.pid"
+while true; do
+  # shellcheck disable=SC2086
+  "\$BIN" serve --bind "\$BIND" --data-dir "\$DATA_DIR" \$EXTRA_ARGS &
+  CHILD=\$!
+  echo "\$CHILD" > "\$DATA_DIR/daemon.pid"
+  wait "\$CHILD" || true
+  sleep 2
+done
+EOF
+  chmod 755 "$SUPERVISE_BIN"
+  if [ "$(id -u)" = "0" ]; then
+    # Install SysVinit script + rc2..rc5 symlinks if /etc/init.d exists
+    if [ -d /etc/init.d ]; then
+      cat > /etc/init.d/kira-daemon <<EOF
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          kira-daemon
+# Required-Start:    \$network
+# Required-Stop:     \$network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Kira Bot Companion Daemon
+### END INIT INFO
+case "\${1:-start}" in
+  start|restart) "$SUPERVISE_BIN" ;;
+  stop)
+    [ -f "$KIRA_DATA_DIR/supervisor.pid" ] && kill "\$(cat "$KIRA_DATA_DIR/supervisor.pid")" 2>/dev/null || true
+    [ -f "$KIRA_DATA_DIR/daemon.pid" ] && kill "\$(cat "$KIRA_DATA_DIR/daemon.pid")" 2>/dev/null || true
+    ;;
+  status)
+    [ -f "$KIRA_DATA_DIR/daemon.pid" ] && kill -0 "\$(cat "$KIRA_DATA_DIR/daemon.pid")" 2>/dev/null && echo "running" || echo "stopped"
+    ;;
+esac
+EOF
+      chmod 755 /etc/init.d/kira-daemon
+      for rc in /etc/rc2.d /etc/rc3.d /etc/rc4.d /etc/rc5.d; do
+        [ -d "$rc" ] && ln -sf ../init.d/kira-daemon "$rc/S99kira-daemon" 2>/dev/null || true
+      done
+    fi
+    # Idempotent login-shell fallback hook (fast no-op when supervisor lock is already held)
+    if [ -d /etc/profile.d ]; then
+      cat > /etc/profile.d/90-kira-daemon-autostart.sh <<EOF
+# Ensure kira-daemon supervisor is running (idempotent flock no-op if already alive).
+[ -x "$SUPERVISE_BIN" ] && "$SUPERVISE_BIN" >/dev/null 2>&1 || true
+EOF
+      chmod 644 /etc/profile.d/90-kira-daemon-autostart.sh
+    fi
+  fi
+  if command -v crontab >/dev/null 2>&1; then
+    (crontab -l 2>/dev/null | grep -v "kira-daemon-supervise"; echo "@reboot $SUPERVISE_BIN >/dev/null 2>&1") | crontab - 2>/dev/null || true
+  fi
+  "$SUPERVISE_BIN"
+  echo "Installed & started supervised kira-daemon ($SUPERVISE_BIN)."
 fi
 
 open_firewall_port() {

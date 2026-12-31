@@ -18,6 +18,7 @@ pub const DEFAULT_STALE_GRACE_MS: i64 = 5 * 60 * 1000; // 5 minutes
 pub const MAX_CATCHUP_TICKS: usize = 64;
 pub const SUPPORTED_ROUTINE_STEP_KINDS: &[&str] = &[
     "template",
+    "notify",
     "http_fetch",
     "script",
     "mcp_read",
@@ -25,6 +26,87 @@ pub const SUPPORTED_ROUTINE_STEP_KINDS: &[&str] = &[
     "webhook",
     "llm",
 ];
+
+/// Returns true when `s` contains any Arabic Unicode block character (used to localize
+/// user-facing push notifications to Arabic vs English).
+pub fn contains_arabic(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
+/// Clean user-facing notification title when a routine cannot complete a run.
+pub fn humanize_routine_failure_title(routine_name: &str) -> String {
+    let trimmed = routine_name.trim();
+    let label = if trimmed.is_empty() { "Kira Routine" } else { trimmed };
+    if contains_arabic(label) {
+        format!("{label} — تعذر التشغيل")
+    } else {
+        format!("{label} — Needs attention")
+    }
+}
+
+/// Maps raw Rust/JSON/SQLite/HTTP technical errors to concise, plain-language user-facing
+/// notification copy (EN/AR). Full technical diagnostics remain stored in SQLite run history
+/// and debug logs (`scheduled_occurrence.error`, `routines.last_error`, `routine.failed`).
+pub fn humanize_notification_error(context_title: &str, raw_error: &str) -> String {
+    let ar = contains_arabic(context_title);
+    let lower = raw_error.to_ascii_lowercase();
+    if lower.contains("invalid routine steps")
+        || lower.contains("unsupported routine step")
+        || lower.contains("invalid cron")
+        || lower.contains("invalid timezone")
+        || lower.contains("serde")
+        || lower.contains("json")
+        || lower.contains("missing required")
+    {
+        return if ar {
+            "تحتاج إعدادات هذه الأتمتة إلى مراجعة. افتح كيرا لعرض التفاصيل.".to_string()
+        } else {
+            "This routine's configuration needs attention. Open Kira to view details.".to_string()
+        };
+    }
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("revoked")
+        || lower.contains("expired")
+        || lower.contains("grant")
+        || lower.contains("api key")
+        || lower.contains("authentication")
+        || lower.contains("denied")
+    {
+        return if ar {
+            "انتهت صلاحية الإذن أو تحتاج إعادة موافقة. افتح كيرا للمراجعة.".to_string()
+        } else {
+            "Authorization expired or needs re-approval. Open Kira to review.".to_string()
+        };
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("dns")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("network")
+        || lower.contains("unreachable")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("429")
+        || lower.contains("rate limit")
+    {
+        return if ar {
+            "مشكلة اتصال مؤقتة. سيعيد كيرا المحاولة تلقائياً.".to_string()
+        } else {
+            "Temporary connection issue. Kira will retry on the next run.".to_string()
+        };
+    }
+    if ar {
+        "تعذر إكمال التشغيل هذه المرة. افتح كيرا لعرض التفاصيل.".to_string()
+    } else {
+        "Couldn't complete this run. Open Kira to view details.".to_string()
+    }
+}
 
 /// Returns true only for globally routable public IP addresses (blocks loopback, RFC1918, CGNAT/Tailscale,
 /// link-local, metadata, unspecified, multicast, IPv6 ULA, site-local, NAT64, 6to4, Teredo/IETF special,
@@ -322,10 +404,14 @@ pub enum SchedulerError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutineStep {
-    /// "llm" | "mcp_read" | "mcp_write" | "webhook" | "template" | "http_fetch" | "script"
+    /// "llm" | "mcp_read" | "mcp_write" | "webhook" | "template" | "notify" | "http_fetch" | "script"
     pub kind: String,
     #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -1511,8 +1597,8 @@ impl RoutineScheduler {
                     .dispatch_event_push(DaemonPushEvent {
                         seq: ev_seq,
                         kind: "routine_failed".to_string(),
-                        title: format!("{} (failed)", routine.name),
-                        body: err.to_string(),
+                        title: humanize_routine_failure_title(&routine.name),
+                        body: humanize_notification_error(&routine.name, &err.to_string()),
                         category: "KIRA_GENERAL".to_string(),
                         thread_id: Some(routine.routine_id.clone()),
                         space_id: Some(routine.space_id.clone()),
@@ -1711,6 +1797,30 @@ impl RoutineScheduler {
 
             let step_res = match step.kind.as_str() {
                 "template" => Ok((substitute_prev(&step.prompt, &prev_output), tainted)),
+                "notify" => {
+                    let raw_tmpl = step
+                        .message
+                        .as_deref()
+                        .or(step.text.as_deref())
+                        .or_else(|| {
+                            step.arguments
+                                .get("message")
+                                .or_else(|| step.arguments.get("text"))
+                                .or_else(|| step.arguments.get("body"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let p = step.prompt.trim();
+                            if p.is_empty() { None } else { Some(p) }
+                        });
+                    let rendered = match raw_tmpl {
+                        Some(tmpl) => substitute_prev(tmpl, &prev_output),
+                        None => prev_output.clone(),
+                    };
+                    Ok((rendered, tainted))
+                }
                 "http_fetch" => {
                     let raw_url = step
                         .url
@@ -1907,8 +2017,8 @@ impl RoutineScheduler {
                         .dispatch_event_push(DaemonPushEvent {
                             seq: ev_seq,
                             kind: "routine_failed".to_string(),
-                            title: format!("{} (failed)", routine.name),
-                            body: err.to_string(),
+                            title: humanize_routine_failure_title(&routine.name),
+                            body: humanize_notification_error(&routine.name, &err.to_string()),
                             category: "KIRA_GENERAL".to_string(),
                             thread_id: Some(routine.routine_id.clone()),
                             space_id: Some(routine.space_id.clone()),
@@ -4513,5 +4623,42 @@ mod tests {
         );
         assert!(matches!(json_suppress, RoutineOutcomeKind::Noop { .. }));
         assert_eq!(jrule, "json_explicit_noop");
+    }
+
+    #[test]
+    fn notify_step_kind_is_validated_and_failure_notifications_never_leak_raw_parser_errors() {
+        let notify_steps = json!([
+            { "kind": "template", "prompt": "BTC $95,000" },
+            { "kind": "notify", "message": "Price update: {{prev}}" }
+        ]);
+        let parsed = validate_routine_definition(
+            "*/5 * * * *",
+            "UTC",
+            "coalesce_latest",
+            &notify_steps.to_string(),
+        )
+        .expect("notify step kind must be supported");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].kind, "notify");
+
+        // Raw Rust/JSON parser errors must map to plain-language EN/AR user copy.
+        let en_body = humanize_notification_error(
+            "BTC Price Check",
+            "invalid routine steps JSON: unsupported routine step kind 'bad_kind'",
+        );
+        assert!(!en_body.contains("JSON"));
+        assert!(!en_body.contains("unsupported routine step"));
+        assert!(en_body.contains("configuration needs attention"));
+
+        let ar_body = humanize_notification_error(
+            "سعر البيتكوين",
+            "invalid routine steps JSON: unsupported routine step kind 'bad_kind'",
+        );
+        assert!(!ar_body.contains("JSON"));
+        assert!(contains_arabic(&ar_body));
+
+        let ar_title = humanize_routine_failure_title("سعر البيتكوين");
+        assert!(ar_title.contains("تعذر التشغيل"));
+        assert!(!ar_title.contains("(failed)"));
     }
 }

@@ -1849,7 +1849,7 @@ impl TurnRunner {
             .unwrap_or("Kira")
             .to_string();
         let notif_body: String = if let Some(ref err) = final_error {
-            format!("Turn failed: {}", err.chars().take(180).collect::<String>())
+            crate::scheduler::humanize_notification_error(&notif_title, err)
         } else {
             final_reply.trim().chars().take(240).collect()
         };
@@ -2528,25 +2528,37 @@ impl TurnRunner {
                         .to_string(),
                     );
                 }
-                return match crate::domain_store::execute_domain_tool(
+                let domain_res = crate::domain_store::execute_domain_tool(
                     &self.db,
                     &req.space_id,
                     Some(&req.chat_id),
                     tool_name,
                     args,
                 )
-                .await
-                {
+                .await;
+                match domain_res {
                     Ok(mut val) => {
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("executionHost".to_string(), json!("daemon_in_process"));
                         }
-                        ExecutedToolOutput::ok(val.to_string())
+                        return ExecutedToolOutput::ok(val.to_string());
                     }
-                    Err(e) => ExecutedToolOutput::err(
-                        json!({ "status": "error", "ok": false, "error": e, "executionHost": "daemon_in_process" }).to_string(),
-                    ),
-                };
+                    Err(e)
+                        if tool_name == "kira_thread_get_main"
+                            && phone_attached_now
+                            && !req.headless =>
+                    {
+                        tracing::debug!(
+                            error = %e,
+                            "kira_thread_get_main not yet synced in daemon; falling back to attached phone bridge"
+                        );
+                    }
+                    Err(e) => {
+                        return ExecutedToolOutput::err(
+                            json!({ "status": "error", "ok": false, "error": e, "executionHost": "daemon_in_process" }).to_string(),
+                        );
+                    }
+                }
             }
         }
 
