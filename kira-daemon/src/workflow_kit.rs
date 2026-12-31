@@ -832,15 +832,9 @@ pub(crate) async fn handle_connectors_upsert(
         .filter(|m| matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
         .unwrap_or_else(|| "POST".to_string());
     let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let headers: BTreeMap<String, String> = params
-        .get("headers")
-        .and_then(Value::as_object)
-        .map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
+    let headers: BTreeMap<String, String> =
+        crate::server::parse_string_map_param(params, &["headers"], "headers", false)?
+            .unwrap_or_default();
     let mut secret_name = params
         .get("secret_name")
         .or_else(|| params.get("secretName"))
@@ -1475,5 +1469,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cleared["secretEnvBindings"], json!({}));
+
+        // JSON-stringified secret_env_bindings (as emitted by Gemini schema sanitizer) on save, patch, update, and clear.
+        let save_str_res = crate::server::handle_scripts_save(
+            &db,
+            &json!({
+                "script_id": "demo_sec_str",
+                "name": "Demo String Bindings",
+                "description": "initial desc",
+                "runtime": "sh",
+                "source": "echo \"tok=$TEST_TOKEN\"",
+                "secret_env_bindings": "{\"TEST_TOKEN\":\"tmp_bind_test_val\"}"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(save_str_res["secretEnvBindings"]["TEST_TOKEN"], json!("tmp_bind_test_val"));
+        let insp_str = crate::server::handle_scripts_inspect(&db, &json!({ "script_id": "demo_sec_str" }))
+            .await
+            .unwrap();
+        assert_eq!(insp_str["secretEnvBindings"]["TEST_TOKEN"], json!("tmp_bind_test_val"));
+
+        // Bindings-only patch with JSON-stringified secret_env_bindings (no text edits).
+        crate::server::handle_scripts_patch(
+            &db,
+            &json!({
+                "script_id": "demo_sec_str",
+                "secret_env_bindings": "{\"TEST_TOKEN\":\"tmp_bind_v2\"}"
+            }),
+        )
+        .await
+        .unwrap();
+        let insp_patched = crate::server::handle_scripts_inspect(&db, &json!({ "script_id": "demo_sec_str" }))
+            .await
+            .unwrap();
+        assert_eq!(insp_patched["secretEnvBindings"]["TEST_TOKEN"], json!("tmp_bind_v2"));
+        assert_eq!(insp_patched["source"], json!("echo \"tok=$TEST_TOKEN\""));
+
+        // kira_script_update (require_existing = true) omitting source preserves source/name/runtime while updating description & clearing bindings via "{}".
+        crate::server::handle_scripts_save_with_mode(
+            &db,
+            &json!({
+                "script_id": "demo_sec_str",
+                "description": "updated desc without source",
+                "secret_env_bindings": "{}"
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        let insp_updated = crate::server::handle_scripts_inspect(&db, &json!({ "script_id": "demo_sec_str" }))
+            .await
+            .unwrap();
+        assert_eq!(insp_updated["name"], json!("Demo String Bindings"));
+        assert_eq!(insp_updated["description"], json!("updated desc without source"));
+        assert_eq!(insp_updated["runtime"], json!("sh"));
+        assert_eq!(insp_updated["source"], json!("echo \"tok=$TEST_TOKEN\""));
+        assert_eq!(insp_updated["secretEnvBindings"], json!({}));
+
+        // kira_script_update on unknown script returns script_not_found.
+        let missing_err = crate::server::handle_scripts_save_with_mode(
+            &db,
+            &json!({ "script_id": "does_not_exist", "description": "nope" }),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.1, "script_not_found");
+
+        // Malformed JSON string secret_env_bindings fails loudly with invalid_request (never silently ignored).
+        let bad_json_err = crate::server::handle_scripts_patch(
+            &db,
+            &json!({
+                "script_id": "demo_sec_str",
+                "secret_env_bindings": "{not valid json"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_json_err.1, "invalid_request");
+
+        // End-to-end script run with bound secret: verifies env injection AND stdout auto-redaction!
+        handle_secrets_set(
+            &db,
+            &vault_arc,
+            &json!({
+                "secret_name": "tmp_bind_live_secret",
+                "value": "ULTRA_SECRET_TOKEN_XYZ_999",
+                "scope": "script_secret"
+            }),
+        )
+        .await
+        .unwrap();
+        crate::server::handle_scripts_save_with_mode(
+            &db,
+            &json!({
+                "script_id": "demo_sec_str",
+                "source": "printf 'len=%s val=%s\\n' \"${#TEST_TOKEN}\" \"$TEST_TOKEN\"",
+                "secret_env_bindings": "{\"TEST_TOKEN\":\"tmp_bind_live_secret\"}"
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        let run_res = crate::server::run_saved_script_with_context(
+            &db,
+            Some(&vault_arc),
+            None,
+            None,
+            None,
+            None,
+            None,
+            "demo_sec_str",
+            &json!({}),
+            15,
+        )
+        .await
+        .unwrap();
+        let stdout = run_res["stdout"].as_str().unwrap_or("");
+        assert!(stdout.contains("len=26"), "expected injected secret length 26, got: {stdout}");
+        assert!(
+            !stdout.contains("ULTRA_SECRET_TOKEN_XYZ_999"),
+            "secret value must be redacted from stdout, got: {stdout}"
+        );
     }
 }

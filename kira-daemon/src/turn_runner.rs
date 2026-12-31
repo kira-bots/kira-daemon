@@ -3322,6 +3322,7 @@ impl TurnRunner {
                 if args.get("steps").is_some() && args.get("source").is_none() {
                     return None;
                 }
+                let require_existing = tool_name == "kira_script_update";
                 let (decision, approval_source) = self
                     .resolve_action_policy(req, live, "script_patch", "script.save", is_tainted)
                     .await;
@@ -3344,6 +3345,7 @@ impl TurnRunner {
                         "turnId": req.turn_id,
                         "chatId": req.chat_id,
                         "spaceId": req.space_id,
+                        "requireExisting": require_existing,
                         "params": args,
                     });
                     return Some(
@@ -3363,7 +3365,7 @@ impl TurnRunner {
                     );
                 }
                 let started_ms = now_unix_millis();
-                let res = crate::server::handle_scripts_save(&self.db, args).await;
+                let res = crate::server::handle_scripts_save_with_mode(&self.db, args, require_existing).await;
                 let sid = args.get("script_id").or_else(|| args.get("id")).and_then(Value::as_str).unwrap_or("script");
                 self.record_auto_effect_completed(
                     req,

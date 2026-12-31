@@ -1151,6 +1151,7 @@ async fn dispatch_rpc(
         "scripts.list" => handle_scripts_list(&state.db, &params).await,
         "scripts.inspect" | "scripts.get" => handle_scripts_inspect(&state.db, &params).await,
         "scripts.save" => handle_scripts_save(&state.db, &params).await,
+        "scripts.update" => handle_scripts_save_with_mode(&state.db, &params, true).await,
         "scripts.patch" => handle_scripts_patch(&state.db, &params).await,
         "scripts.delete" => handle_scripts_delete(&state.db, &params).await,
         "scripts.run" => {
@@ -2796,46 +2797,101 @@ pub(crate) async fn handle_scripts_inspect(
     }))
 }
 
+/// Parse a freeform string-to-string map parameter that may arrive either as a JSON object
+/// (`{"ENV_VAR": "secret_name"}`) or as a JSON-encoded object string (`"{\"ENV_VAR\":\"secret_name\"}"`,
+/// emitted when provider schema sanitizers convert empty-property `object` fields to `STRING`).
+///
+/// - Missing, `null`, or empty string -> `Ok(None)`
+/// - `{}` or `"{}"` -> `Ok(Some(BTreeMap::new()))` (explicitly clears an existing map)
+/// - Malformed JSON string, non-object value, or non-string entry value -> `Err(BAD_REQUEST)`
+pub(crate) fn parse_string_map_param(
+    params: &Value,
+    keys: &[&str],
+    field_label: &str,
+    skip_empty_values: bool,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, (StatusCode, &'static str, String)> {
+    let raw = keys.iter().find_map(|k| params.get(*k));
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let owned_obj: serde_json::Map<String, Value>;
+    let obj_ref: &serde_json::Map<String, Value> = match val {
+        Value::Object(obj) => obj,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("{field_label} must be a JSON object or JSON-encoded object string: {e}"),
+                )
+            })?;
+            match parsed {
+                Value::Object(map) => {
+                    owned_obj = map;
+                    &owned_obj
+                }
+                _ => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        format!("{field_label} JSON string must decode to a JSON object"),
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("{field_label} must be a JSON object or JSON-encoded object string"),
+            ));
+        }
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in obj_ref {
+        let ks = k.trim();
+        if ks.is_empty() {
+            continue;
+        }
+        let Some(vs_raw) = v.as_str() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("{field_label}['{ks}'] must be a string"),
+            ));
+        };
+        let vs = if skip_empty_values { vs_raw.trim() } else { vs_raw };
+        if skip_empty_values && vs.is_empty() {
+            continue;
+        }
+        out.insert(ks.to_string(), vs.to_string());
+    }
+    Ok(Some(out))
+}
+
 pub(crate) async fn handle_scripts_save(
     db: &DaemonDb,
     params: &Value,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    handle_scripts_save_with_mode(db, params, false).await
+}
+
+pub(crate) async fn handle_scripts_save_with_mode(
+    db: &DaemonDb,
+    params: &Value,
+    require_existing: bool,
 ) -> Result<Value, (StatusCode, &'static str, String)> {
     let script_id = validate_sync_segment(
         required_str_any(params, &["script_id", "scriptId", "id"])?,
         "script_id",
     )?;
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or(&script_id)
-        .trim()
-        .to_string();
-    let description = params
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let runtime = params
-        .get("runtime")
-        .and_then(Value::as_str)
-        .unwrap_or("sh")
-        .trim()
-        .to_ascii_lowercase();
-    if !matches!(runtime.as_str(), "sh" | "bash" | "python3" | "node") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_runtime",
-            "runtime must be one of: sh, bash, python3, node".into(),
-        ));
-    }
-    let source = required_str(params, "source", "source")?.to_string();
-    if source.len() > 64 * 1024 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "script_too_large",
-            "script source exceeds 64 KiB limit".into(),
-        ));
-    }
     let default_args = params
         .get("default_args")
         .or_else(|| params.get("defaultArgs"))
@@ -2855,28 +2911,95 @@ pub(crate) async fn handle_scripts_save(
         .map(str::trim)
         .filter(|s| matches!(*s, "action_or_error" | "every_run" | "errors_only"))
         .map(ToString::to_string);
-    let secret_env_bindings_opt: Option<std::collections::BTreeMap<String, String>> = params
-        .get("secret_env_bindings")
-        .or_else(|| params.get("secretEnvBindings"))
-        .and_then(Value::as_object)
-        .map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| {
-                    let ks = k.trim();
-                    let vs = v.as_str().map(str::trim).unwrap_or("");
-                    if ks.is_empty() || vs.is_empty() {
-                        None
-                    } else {
-                        Some((ks.to_string(), vs.to_string()))
-                    }
-                })
-                .collect()
-        });
+    let secret_env_bindings_opt = parse_string_map_param(
+        params,
+        &["secret_env_bindings", "secretEnvBindings"],
+        "secret_env_bindings",
+        true,
+    )?;
+
     let _guard = daemon_scripts_lock().lock().await;
     let mut scripts = load_daemon_scripts(db).await?;
     let prev = scripts.get(&script_id).cloned();
+    if require_existing && prev.is_none() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "script_not_found",
+            format!("saved script '{script_id}' not found on daemon"),
+        ));
+    }
+
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| prev.as_ref().map(|p| p.name.clone()))
+        .unwrap_or_else(|| script_id.clone());
+    let description = params
+        .get("description")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| prev.as_ref().map(|p| p.description.clone()))
+        .unwrap_or_default();
+    let runtime = params
+        .get("runtime")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| prev.as_ref().map(|p| p.runtime.clone()))
+        .unwrap_or_else(|| "sh".to_string());
+    if !matches!(runtime.as_str(), "sh" | "bash" | "python3" | "node") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_runtime",
+            "runtime must be one of: sh, bash, python3, node".into(),
+        ));
+    }
+    let source = match params.get("source") {
+        None | Some(Value::Null) => prev
+            .as_ref()
+            .map(|p| p.source.clone())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "missing required field 'source'".to_string(),
+                )
+            })?,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "field 'source' must be a string".to_string(),
+                )
+            })?;
+            if s.trim().is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "field 'source' must be non-empty".to_string(),
+                ));
+            }
+            s.to_string()
+        }
+    };
+    if source.len() > 64 * 1024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "script_too_large",
+            "script source exceeds 64 KiB limit".into(),
+        ));
+    }
+
     let now = now_unix_millis();
     let new_sha = sha256_hex_str(&source);
+    let final_bindings = match secret_env_bindings_opt {
+        Some(explicit) => explicit,
+        None => prev.as_ref().map(|p| p.secret_env_bindings.clone()).unwrap_or_default(),
+    };
     scripts.insert(
         script_id.clone(),
         DaemonScriptRecord {
@@ -2889,10 +3012,7 @@ pub(crate) async fn handle_scripts_save(
             default_cron: default_cron.or_else(|| prev.as_ref().and_then(|p| p.default_cron.clone())),
             default_notify_policy: default_notify_policy
                 .or_else(|| prev.as_ref().and_then(|p| p.default_notify_policy.clone())),
-            secret_env_bindings: match secret_env_bindings_opt {
-                Some(explicit) => explicit,
-                None => prev.as_ref().map(|p| p.secret_env_bindings.clone()).unwrap_or_default(),
-            },
+            secret_env_bindings: final_bindings.clone(),
             run_count: prev.as_ref().map(|p| p.run_count).unwrap_or(0),
             last_run_at: prev.as_ref().and_then(|p| p.last_run_at),
             last_status: prev.as_ref().and_then(|p| p.last_status.clone()),
@@ -2900,7 +3020,12 @@ pub(crate) async fn handle_scripts_save(
         },
     );
     save_daemon_scripts(db, &scripts).await?;
-    Ok(json!({ "scriptId": script_id, "saved": true, "sha256": new_sha }))
+    Ok(json!({
+        "scriptId": script_id,
+        "saved": true,
+        "sha256": new_sha,
+        "secretEnvBindings": final_bindings,
+    }))
 }
 
 pub(crate) async fn handle_mcp_upsert_server(
@@ -2998,29 +3123,19 @@ pub(crate) async fn handle_mcp_upsert_server(
 
     let mut env_map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let mut has_secret_payload = false;
-    if let Some(obj) = params.get("env").and_then(Value::as_object) {
+    if let Some(parsed_env) = parse_string_map_param(params, &["env"], "env", false)? {
         has_secret_payload = true;
-        for (k, v) in obj {
-            if let Some(vs) = v.as_str() {
-                let ks = k.trim();
-                if !ks.is_empty() {
-                    env_map.insert(ks.to_string(), vs.to_string());
-                }
-            }
+        for (k, v) in parsed_env {
+            env_map.insert(k, v);
         }
     }
-    if let Some(obj) = params.get("headers").and_then(Value::as_object) {
+    if let Some(parsed_headers) = parse_string_map_param(params, &["headers"], "headers", false)? {
         has_secret_payload = true;
-        for (k, v) in obj {
-            if let Some(vs) = v.as_str() {
-                let ks = k.trim();
-                if !ks.is_empty() {
-                    if ks.eq_ignore_ascii_case("authorization") {
-                        env_map.insert("AUTHORIZATION".to_string(), vs.to_string());
-                    } else {
-                        env_map.insert(format!("HTTP_HEADER:{ks}"), vs.to_string());
-                    }
-                }
+        for (k, v) in parsed_headers {
+            if k.eq_ignore_ascii_case("authorization") {
+                env_map.insert("AUTHORIZATION".to_string(), v);
+            } else {
+                env_map.insert(format!("HTTP_HEADER:{k}"), v);
             }
         }
     }
@@ -3113,23 +3228,12 @@ pub(crate) async fn handle_scripts_patch(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let secret_env_bindings_opt: Option<std::collections::BTreeMap<String, String>> = params
-        .get("secret_env_bindings")
-        .or_else(|| params.get("secretEnvBindings"))
-        .and_then(Value::as_object)
-        .map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| {
-                    let ks = k.trim();
-                    let vs = v.as_str().map(str::trim).unwrap_or("");
-                    if ks.is_empty() || vs.is_empty() {
-                        None
-                    } else {
-                        Some((ks.to_string(), vs.to_string()))
-                    }
-                })
-                .collect()
-        });
+    let secret_env_bindings_opt = parse_string_map_param(
+        params,
+        &["secret_env_bindings", "secretEnvBindings"],
+        "secret_env_bindings",
+        true,
+    )?;
 
     let mut edits: Vec<(String, String)> = Vec::new();
     if let Some(arr) = params.get("edits").and_then(Value::as_array) {
@@ -3241,6 +3345,11 @@ pub(crate) async fn handle_scripts_patch(
     let new_sha = sha256_hex_str(&updated_source);
     let new_lines = updated_source.lines().count();
     let new_chars = updated_source.chars().count();
+    let final_bindings = if let Some(ref bindings) = secret_env_bindings_opt {
+        bindings.clone()
+    } else {
+        rec.secret_env_bindings.clone()
+    };
     if !dry_run {
         rec.source = updated_source;
         if let Some(bindings) = secret_env_bindings_opt {
@@ -3258,6 +3367,7 @@ pub(crate) async fn handle_scripts_patch(
         "sha256": new_sha,
         "totalLines": new_lines,
         "totalChars": new_chars,
+        "secretEnvBindings": final_bindings,
     }))
 }
 
@@ -3838,11 +3948,13 @@ fn merge_routine_agent_config_opt(
     if let Some(v) = params.get("daily_cost_usd_cap").or_else(|| params.get("dailyCostUsdCap")).and_then(Value::as_f64) {
         cfg.daily_cost_usd_cap = if v > 0.0 { Some(v) } else { None };
     }
-    if let Some(obj) = params.get("secret_env_bindings").or_else(|| params.get("secretEnvBindings")).and_then(Value::as_object) {
-        cfg.secret_env_bindings = obj
-            .iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.trim().to_string(), s.trim().to_string())))
-            .collect();
+    if let Ok(Some(bindings)) = parse_string_map_param(
+        params,
+        &["secret_env_bindings", "secretEnvBindings"],
+        "secret_env_bindings",
+        true,
+    ) {
+        cfg.secret_env_bindings = bindings;
     }
     if let Some(v) = params.get("circuit_breaker_threshold").or_else(|| params.get("circuitBreakerThreshold")).and_then(Value::as_u64) {
         cfg.circuit_breaker_threshold = Some((v as u32).clamp(1, 20));
@@ -5505,8 +5617,12 @@ async fn execute_approved_effect(
             Err((_, _, msg)) => ("failed", None, Some(msg)),
         }
     } else if effect.kind == "script.save" {
+        let require_existing = payload
+            .get("requireExisting")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let params = payload.get("params").cloned().unwrap_or(payload);
-        match handle_scripts_save(&state.db, &params).await {
+        match handle_scripts_save_with_mode(&state.db, &params, require_existing).await {
             Ok(val) => ("succeeded", Some(val.to_string()), None),
             Err((_, _, msg)) => ("failed", None, Some(msg)),
         }
