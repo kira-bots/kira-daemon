@@ -134,8 +134,9 @@ impl AppState {
         }));
         let loopback_token = load_or_create_loopback_token(&config.data_dir);
         let _ = crate::workflow_kit::ensure_kira_ctl_helper(&config.data_dir);
-        scheduler.set_loopback_context(config.data_dir.clone(), config.bind_port, loopback_token.clone());
-        turn_runner.set_loopback_context(config.bind_port, loopback_token.clone());
+        let bind_port = config.bind_addr.port();
+        scheduler.set_loopback_context(config.data_dir.clone(), bind_port, loopback_token.clone());
+        turn_runner.set_loopback_context(bind_port, loopback_token.clone());
         Arc::new(Self {
             config,
             identity: Arc::new(identity),
@@ -1172,7 +1173,7 @@ async fn dispatch_rpc(
                 &state.db,
                 Some(&state.vault),
                 Some(&state.config.data_dir),
-                Some(state.config.bind_port),
+                Some(state.config.bind_addr.port()),
                 Some(&state.loopback_token),
                 None,
                 None,
@@ -5964,7 +5965,7 @@ async fn handle_local_tool(
         let _ = state
             .scheduler
             .dispatch_event_push(crate::scheduler::DaemonPushEvent {
-                seq,
+                seq: seq.max(0) as u64,
                 kind: "local.notify".to_string(),
                 title,
                 body,
@@ -5973,7 +5974,7 @@ async fn handle_local_tool(
                 space_id: Some(space_id.to_string()),
                 chat_id: None,
                 effect_id: None,
-                deep_link: None,
+                deep_link: "kira://home".to_string(),
                 force_immediate: false,
                 priority: Some(priority),
             })

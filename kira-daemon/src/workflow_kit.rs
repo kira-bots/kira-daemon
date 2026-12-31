@@ -550,9 +550,16 @@ pub(crate) async fn resolve_secret_env_bindings(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("active secret '{secret_name}' missing from vault"))?;
         let plain = vault
-            .open_grant(&grant.grant_id, &grant.scope, &grant.nonce_hex, &grant.ciphertext_b64)
+            .open_grant(
+                &grant.grant_id,
+                &grant.scope,
+                &crate::crypto::SealedSecret {
+                    nonce_hex: grant.nonce_hex.clone(),
+                    ciphertext_b64: grant.ciphertext_b64.clone(),
+                },
+            )
             .map_err(|e| format!("failed decrypting secret '{secret_name}': {e}"))?;
-        let val = String::from_utf8(plain)
+        let val = String::from_utf8(plain.to_vec())
             .map_err(|_| format!("secret '{secret_name}' is not valid UTF-8"))?;
         out.push((clean_env.to_string(), val));
     }
@@ -756,7 +763,7 @@ async fn save_connectors(
     let encoded = serde_json::to_string(map).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, "serde_error", e.to_string())
     })?;
-    db.set_meta(CONNECTORS_META_KEY.to_string(), encoded)
+    db.upsert_meta(CONNECTORS_META_KEY.to_string(), encoded)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
     // Synchronize enabled connector URLs with AutonomyConfig.webhook_allowlist so approved
@@ -772,7 +779,7 @@ async fn save_connectors(
             }
         }
     }
-    let _ = crate::autonomy::save_autonomy_config(db, &cfg).await;
+    let _ = crate::autonomy::save_autonomy_config(db, cfg).await;
     Ok(())
 }
 
