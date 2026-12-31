@@ -1402,5 +1402,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cdel["deleted"], true);
+
+        // MCP upsert: url alias + auth_token + custom headers sealed into encrypted vault grant.
+        let vault_arc = std::sync::Arc::new(DaemonVault::new_unlocked("test-node".to_string(), [7u8; 32]));
+        let mcp = crate::mcp_supervisor::McpSupervisor::new(db.clone(), vault_arc.clone());
+        let mcp_res = crate::server::handle_mcp_upsert_server(
+            &db,
+            &vault_arc,
+            &mcp,
+            &json!({
+                "server_id": "t3code",
+                "name": "T3 Code",
+                "url": "https://t3.example.com/mcp",
+                "auth_token": "tok_super_secret_999",
+                "headers": { "X-Tenant": "kira-main" }
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mcp_res["saved"], true);
+        assert_eq!(mcp_res["hasVaultEnv"], true);
+        let row = db.get_mcp_server("t3code".to_string()).await.unwrap().unwrap();
+        assert_eq!(row.transport, "http");
+        assert_eq!(row.remote_url.as_deref(), Some("https://t3.example.com/mcp"));
+        let grant_id = row.env_grant_id.expect("env_grant_id must be set");
+        let grant = db.get_vault_grant(grant_id.clone()).await.unwrap().unwrap();
+        let plain = vault.open_grant(&grant.grant_id, &grant.scope, &grant.sealed()).unwrap();
+        let env_map: HashMap<String, String> = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(env_map.get("AUTHORIZATION").map(String::as_str), Some("tok_super_secret_999"));
+        assert_eq!(env_map.get("HTTP_HEADER:X-Tenant").map(String::as_str), Some("kira-main"));
+
+        // Scripts save + patch: secret_env_bindings set, preserved on omit, updated on patch, cleared with {}.
+        crate::server::handle_scripts_save(
+            &db,
+            &json!({
+                "script_id": "demo_sec",
+                "name": "Demo",
+                "runtime": "sh",
+                "source": "echo hello",
+                "secret_env_bindings": { "API_KEY": "my_secret" }
+            }),
+        )
+        .await
+        .unwrap();
+        crate::server::handle_scripts_patch(
+            &db,
+            &json!({
+                "script_id": "demo_sec",
+                "secret_env_bindings": { "API_KEY": "my_secret_v2" }
+            }),
+        )
+        .await
+        .unwrap();
+        let inspected = crate::server::handle_scripts_inspect(&db, &json!({ "script_id": "demo_sec" }))
+            .await
+            .unwrap();
+        assert_eq!(inspected["secretEnvBindings"]["API_KEY"], json!("my_secret_v2"));
+        crate::server::handle_scripts_save(
+            &db,
+            &json!({
+                "script_id": "demo_sec",
+                "name": "Demo",
+                "runtime": "sh",
+                "source": "echo hello",
+                "secret_env_bindings": {}
+            }),
+        )
+        .await
+        .unwrap();
+        let cleared = crate::server::handle_scripts_inspect(&db, &json!({ "script_id": "demo_sec" }))
+            .await
+            .unwrap();
+        assert_eq!(cleared["secretEnvBindings"], json!({}));
     }
 }

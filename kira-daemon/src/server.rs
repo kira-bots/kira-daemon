@@ -1198,80 +1198,15 @@ async fn dispatch_rpc(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             Ok(json!({ "servers": rows }))
         }
-        "mcp.upsert_server" => {
-            let server_id = params
-                .get("server_id")
-                .or_else(|| params.get("serverId"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "missing server_id".to_string(),
-                    )
-                })?
-                .to_string();
-            let label = params
-                .get("label")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&server_id)
-                .to_string();
-            let transport = params
-                .get("transport")
-                .and_then(|v| v.as_str())
-                .unwrap_or("stdio")
-                .to_string();
-            let command = params
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let args_json = params
-                .get("args")
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "[]".to_string());
-            let cwd = params
-                .get("cwd")
-                .and_then(|v| v.as_str())
-                .unwrap_or(".")
-                .to_string();
-            let env_grant_id = params
-                .get("env_grant_id")
-                .or_else(|| params.get("envGrantId"))
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let remote_url = params
-                .get("remote_url")
-                .or_else(|| params.get("remoteUrl"))
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let enabled = params
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let now = now_unix_millis();
-            state
-                .db
-                .upsert_mcp_server(HostedMcpServerRow {
-                    server_id: server_id.clone(),
-                    label,
-                    transport,
-                    command,
-                    args_json,
-                    cwd,
-                    env_grant_id,
-                    remote_url,
-                    enabled,
-                    consecutive_failures: 0,
-                    circuit_open: false,
-                    created_at: now,
-                    updated_at: now,
-                })
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-            state.mcp.stop_server(&server_id).await;
-            Ok(json!({ "serverId": server_id, "saved": true }))
+        "mcp.upsert_server" | "mcp.add_server" | "mcp.update_server" => {
+            handle_mcp_upsert_server(
+                &state.db,
+                &state.vault,
+                &state.mcp,
+                &params,
+                method == "mcp.update_server",
+            )
+            .await
         }
         "mcp.remove_server" => {
             let server_id = required_str(&params, "server_id", "serverId")?;
@@ -2813,6 +2748,7 @@ pub(crate) async fn handle_scripts_inspect(
             "defaultArgs": s.default_args,
             "defaultCron": s.default_cron,
             "defaultNotifyPolicy": s.default_notify_policy,
+            "secretEnvBindings": s.secret_env_bindings,
             "runCount": s.run_count,
             "lastRunAt": s.last_run_at,
             "lastStatus": s.last_status,
@@ -2848,6 +2784,7 @@ pub(crate) async fn handle_scripts_inspect(
         "totalLines": total_lines,
         "hasMore": has_more,
         "nextOffset": next_offset,
+        "secretEnvBindings": s.secret_env_bindings,
         "sha256": sha256,
         "defaultArgs": s.default_args,
         "defaultCron": s.default_cron,
@@ -2918,16 +2855,23 @@ pub(crate) async fn handle_scripts_save(
         .map(str::trim)
         .filter(|s| matches!(*s, "action_or_error" | "every_run" | "errors_only"))
         .map(ToString::to_string);
-    let secret_env_bindings: std::collections::BTreeMap<String, String> = params
+    let secret_env_bindings_opt: Option<std::collections::BTreeMap<String, String>> = params
         .get("secret_env_bindings")
         .or_else(|| params.get("secretEnvBindings"))
         .and_then(Value::as_object)
         .map(|obj| {
             obj.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.trim().to_string(), s.trim().to_string())))
+                .filter_map(|(k, v)| {
+                    let ks = k.trim();
+                    let vs = v.as_str().map(str::trim).unwrap_or("");
+                    if ks.is_empty() || vs.is_empty() {
+                        None
+                    } else {
+                        Some((ks.to_string(), vs.to_string()))
+                    }
+                })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let _guard = daemon_scripts_lock().lock().await;
     let mut scripts = load_daemon_scripts(db).await?;
     let prev = scripts.get(&script_id).cloned();
@@ -2945,10 +2889,9 @@ pub(crate) async fn handle_scripts_save(
             default_cron: default_cron.or_else(|| prev.as_ref().and_then(|p| p.default_cron.clone())),
             default_notify_policy: default_notify_policy
                 .or_else(|| prev.as_ref().and_then(|p| p.default_notify_policy.clone())),
-            secret_env_bindings: if !secret_env_bindings.is_empty() {
-                secret_env_bindings
-            } else {
-                prev.as_ref().map(|p| p.secret_env_bindings.clone()).unwrap_or_default()
+            secret_env_bindings: match secret_env_bindings_opt {
+                Some(explicit) => explicit,
+                None => prev.as_ref().map(|p| p.secret_env_bindings.clone()).unwrap_or_default(),
             },
             run_count: prev.as_ref().map(|p| p.run_count).unwrap_or(0),
             last_run_at: prev.as_ref().and_then(|p| p.last_run_at),
@@ -2958,6 +2901,191 @@ pub(crate) async fn handle_scripts_save(
     );
     save_daemon_scripts(db, &scripts).await?;
     Ok(json!({ "scriptId": script_id, "saved": true, "sha256": new_sha }))
+}
+
+pub(crate) async fn handle_mcp_upsert_server(
+    db: &DaemonDb,
+    vault: &DaemonVault,
+    mcp: &McpSupervisor,
+    params: &Value,
+    require_existing: bool,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let server_id = params
+        .get("server_id")
+        .or_else(|| params.get("serverId"))
+        .or_else(|| params.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "missing server_id".to_string(),
+            )
+        })?
+        .to_string();
+    let existing = db
+        .get_mcp_server(server_id.clone())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+    if require_existing && existing.is_none() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown MCP server '{server_id}'"),
+        ));
+    }
+    let label = params
+        .get("label")
+        .or_else(|| params.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| existing.as_ref().map(|e| e.label.clone()))
+        .unwrap_or_else(|| server_id.clone());
+    let remote_url = params
+        .get("remote_url")
+        .or_else(|| params.get("remoteUrl"))
+        .or_else(|| params.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| existing.as_ref().and_then(|e| e.remote_url.clone()));
+    let transport = params
+        .get("transport")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| existing.as_ref().map(|e| e.transport.clone()))
+        .unwrap_or_else(|| if remote_url.is_some() { "http".to_string() } else { "stdio".to_string() });
+    let command = params
+        .get("command")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| existing.as_ref().map(|e| e.command.clone()))
+        .unwrap_or_default();
+    let args_json = params
+        .get("args")
+        .map(|v| v.to_string())
+        .or_else(|| existing.as_ref().map(|e| e.args_json.clone()))
+        .unwrap_or_else(|| "[]".to_string());
+    let cwd = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| existing.as_ref().map(|e| e.cwd.clone()))
+        .unwrap_or_else(|| ".".to_string());
+    let enabled = params
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .or_else(|| existing.as_ref().map(|e| e.enabled))
+        .unwrap_or(true);
+
+    // Seal auth_token, headers, and/or env directly into the encrypted daemon vault (`env_grant_id`).
+    // Plaintext tokens/headers are NEVER persisted in `hosted_mcp_servers`.
+    let mut env_grant_id = params
+        .get("env_grant_id")
+        .or_else(|| params.get("envGrantId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| existing.as_ref().and_then(|e| e.env_grant_id.clone()));
+
+    let mut env_map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut has_secret_payload = false;
+    if let Some(obj) = params.get("env").and_then(Value::as_object) {
+        has_secret_payload = true;
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                let ks = k.trim();
+                if !ks.is_empty() {
+                    env_map.insert(ks.to_string(), vs.to_string());
+                }
+            }
+        }
+    }
+    if let Some(obj) = params.get("headers").and_then(Value::as_object) {
+        has_secret_payload = true;
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                let ks = k.trim();
+                if !ks.is_empty() {
+                    if ks.eq_ignore_ascii_case("authorization") {
+                        env_map.insert("AUTHORIZATION".to_string(), vs.to_string());
+                    } else {
+                        env_map.insert(format!("HTTP_HEADER:{ks}"), vs.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tok) = params
+        .get("auth_token")
+        .or_else(|| params.get("authToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        has_secret_payload = true;
+        env_map.insert("AUTHORIZATION".to_string(), tok.to_string());
+    }
+    let now = now_unix_millis();
+    if has_secret_payload && !env_map.is_empty() {
+        let grant_id = env_grant_id
+            .clone()
+            .unwrap_or_else(|| format!("mcp_env_{server_id}"));
+        let payload_bytes = serde_json::to_vec(&env_map).map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "serde_error", e.to_string())
+        })?;
+        let sealed = vault
+            .seal_grant(&grant_id, "mcp_server", &payload_bytes)
+            .map_err(|e| (StatusCode::LOCKED, "vault_error", e.to_string()))?;
+        db.upsert_vault_grant(crate::db::VaultGrantRow {
+            grant_id: grant_id.clone(),
+            scope: "mcp_server".to_string(),
+            label: format!("MCP env: {label}"),
+            provider_or_server: server_id.clone(),
+            nonce_hex: sealed.nonce_hex,
+            ciphertext_b64: sealed.ciphertext_b64,
+            expires_at: None,
+            created_at: now,
+            revoked: false,
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+        env_grant_id = Some(grant_id);
+    }
+
+    db.upsert_mcp_server(HostedMcpServerRow {
+        server_id: server_id.clone(),
+        label,
+        transport,
+        command,
+        args_json,
+        cwd,
+        env_grant_id: env_grant_id.clone(),
+        remote_url: remote_url.clone(),
+        enabled,
+        consecutive_failures: 0,
+        circuit_open: false,
+        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+        updated_at: now,
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+    mcp.stop_server(&server_id).await;
+    Ok(json!({
+        "ok": true,
+        "serverId": server_id,
+        "saved": true,
+        "remoteUrl": remote_url,
+        "hasVaultEnv": env_grant_id.is_some(),
+    }))
 }
 
 pub(crate) async fn handle_scripts_patch(
@@ -2985,6 +3113,24 @@ pub(crate) async fn handle_scripts_patch(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let secret_env_bindings_opt: Option<std::collections::BTreeMap<String, String>> = params
+        .get("secret_env_bindings")
+        .or_else(|| params.get("secretEnvBindings"))
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    let ks = k.trim();
+                    let vs = v.as_str().map(str::trim).unwrap_or("");
+                    if ks.is_empty() || vs.is_empty() {
+                        None
+                    } else {
+                        Some((ks.to_string(), vs.to_string()))
+                    }
+                })
+                .collect()
+        });
+
     let mut edits: Vec<(String, String)> = Vec::new();
     if let Some(arr) = params.get("edits").and_then(Value::as_array) {
         for item in arr {
@@ -3006,7 +3152,7 @@ pub(crate) async fn handle_scripts_patch(
                 })?;
             edits.push((old_s.to_string(), new_s.to_string()));
         }
-    } else {
+    } else if params.get("old_text").or_else(|| params.get("oldText")).or_else(|| params.get("search")).is_some() {
         let old_s = params
             .get("old_text")
             .or_else(|| params.get("oldText"))
@@ -3025,8 +3171,12 @@ pub(crate) async fn handle_scripts_patch(
             })?;
         edits.push((old_s.to_string(), new_s.to_string()));
     }
-    if edits.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "invalid_request", "at least one edit is required".into()));
+    if edits.is_empty() && secret_env_bindings_opt.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "at least one edit or secret_env_bindings is required".into(),
+        ));
     }
 
     let _guard = daemon_scripts_lock().lock().await;
@@ -3093,6 +3243,9 @@ pub(crate) async fn handle_scripts_patch(
     let new_chars = updated_source.chars().count();
     if !dry_run {
         rec.source = updated_source;
+        if let Some(bindings) = secret_env_bindings_opt {
+            rec.secret_env_bindings = bindings;
+        }
         rec.updated_at = now_unix_millis();
         save_daemon_scripts(db, &scripts).await?;
     }

@@ -1872,6 +1872,7 @@ impl RoutineScheduler {
                         .ok()
                         .flatten();
                     let extra_bindings = agent_cfg_opt.as_ref().map(|c| &c.secret_env_bindings);
+                    const SCRIPT_STEP_TIMEOUT_SECS: u64 = 60;
                     let lb = self.loopback_ctx.get();
                     let res = crate::server::run_saved_script_with_context(
                         &self.db,
@@ -1883,7 +1884,7 @@ impl RoutineScheduler {
                         extra_bindings,
                         script_id,
                         &args,
-                        60,
+                        SCRIPT_STEP_TIMEOUT_SECS,
                     )
                     .await
                     .map_err(|(_, _, msg)| SchedulerError::Execution(msg))?;
@@ -1909,9 +1910,9 @@ impl RoutineScheduler {
                         let redacted = crate::server::redact_forensic_text(&raw_detail);
                         let msg = if timed_out {
                             if redacted.is_empty() {
-                                format!("script '{script_id}' timed out after 30s")
+                                format!("script '{script_id}' timed out after {SCRIPT_STEP_TIMEOUT_SECS}s")
                             } else {
-                                format!("script '{script_id}' timed out after 30s: {redacted}")
+                                format!("script '{script_id}' timed out after {SCRIPT_STEP_TIMEOUT_SECS}s: {redacted}")
                             }
                         } else if redacted.is_empty() {
                             format!("script '{script_id}' exited with {exit_code}")

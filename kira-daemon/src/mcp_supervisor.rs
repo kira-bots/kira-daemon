@@ -472,6 +472,14 @@ impl McpSupervisor {
             };
             req = req.header("Authorization", hdr);
         }
+        for (k, v) in &vaulted {
+            if let Some(hdr_name) = k.strip_prefix("HTTP_HEADER:") {
+                let clean = hdr_name.trim();
+                if !clean.is_empty() && !clean.eq_ignore_ascii_case("authorization") {
+                    req = req.header(clean, v.as_str());
+                }
+            }
+        }
         let mut resp = req
             .send()
             .await

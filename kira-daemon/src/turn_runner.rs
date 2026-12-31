@@ -4183,52 +4183,17 @@ impl TurnRunner {
                 ))
             }
             "daemon_mcp_add" | "daemon_mcp_update" => {
-                let server_id = args
-                    .get("server_id")
-                    .or_else(|| args.get("serverId"))
-                    .or_else(|| args.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if server_id.is_empty() {
-                    return Some(ExecutedToolOutput::err(
-                        json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "server_id is required" }).to_string(),
-                    ));
-                }
-                let existing = self.db.list_mcp_servers().await.unwrap_or_default().into_iter().find(|s| s.server_id == server_id);
-                if tool_name == "daemon_mcp_update" && existing.is_none() {
-                    return Some(ExecutedToolOutput::err(
-                        json!({ "status": "error", "ok": false, "error": "not_found", "message": format!("unknown MCP server '{server_id}'") }).to_string(),
-                    ));
-                }
-                let now = now_unix_millis();
-                let row = crate::db::HostedMcpServerRow {
-                    server_id: server_id.clone(),
-                    label: args.get("label").and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().map(|e| e.label.clone())).unwrap_or_else(|| server_id.clone()),
-                    transport: args.get("transport").and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().map(|e| e.transport.clone())).unwrap_or_else(|| "stdio".to_string()),
-                    command: args.get("command").and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().map(|e| e.command.clone())).unwrap_or_default(),
-                    args_json: args.get("args").map(|v| v.to_string()).or_else(|| existing.as_ref().map(|e| e.args_json.clone())).unwrap_or_else(|| "[]".to_string()),
-                    cwd: args.get("cwd").and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().map(|e| e.cwd.clone())).unwrap_or_else(|| ".".to_string()),
-                    env_grant_id: args.get("env_grant_id").or_else(|| args.get("envGrantId")).and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().and_then(|e| e.env_grant_id.clone())),
-                    remote_url: args.get("remote_url").or_else(|| args.get("remoteUrl")).or_else(|| args.get("url")).and_then(Value::as_str).map(ToString::to_string).or_else(|| existing.as_ref().and_then(|e| e.remote_url.clone())),
-                    enabled: args.get("enabled").and_then(Value::as_bool).or_else(|| existing.as_ref().map(|e| e.enabled)).unwrap_or(true),
-                    consecutive_failures: 0,
-                    circuit_open: false,
-                    created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
-                    updated_at: now,
-                };
-                match self.db.upsert_mcp_server(row).await {
-                    Ok(()) => {
-                        self.mcp.stop_server(&server_id).await;
-                        Some(ExecutedToolOutput::ok(
-                            json!({ "status": "ok", "ok": true, "serverId": server_id, "saved": true, "executionHost": "daemon_in_process" }).to_string(),
-                        ))
-                    }
-                    Err(e) => Some(ExecutedToolOutput::err(
-                        json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
-                    )),
-                }
+                Some(map_res(
+                    crate::server::handle_mcp_upsert_server(
+                        &self.db,
+                        &self.vault,
+                        &self.mcp,
+                        args,
+                        tool_name == "daemon_mcp_update",
+                    )
+                    .await,
+                    false,
+                ))
             }
             "daemon_mcp_remove" => {
                 let server_id = args
