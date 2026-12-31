@@ -3512,6 +3512,7 @@ mod tests {
             { "kind": "mcp_read", "server_id": "srv1", "tool_name": "get_rate" },
             { "kind": "llm", "prompt": "Summarize {{prev}}", "provider": "gemini", "model": "gemini-3.5-flash-lite" },
             { "kind": "template", "prompt": "BTC: {{prev}}" },
+            { "kind": "notify", "message": "BTC: {{prev}}" },
             { "kind": "mcp_write", "server_id": "srv1", "tool_name": "notify", "consequential": true },
             { "kind": "webhook", "url": "https://hooks.example.com/kira", "consequential": true }
         ]);
