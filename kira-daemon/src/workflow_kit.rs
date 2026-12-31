@@ -1428,7 +1428,7 @@ mod tests {
         assert_eq!(row.remote_url.as_deref(), Some("https://t3.example.com/mcp"));
         let grant_id = row.env_grant_id.expect("env_grant_id must be set");
         let grant = db.get_vault_grant(grant_id.clone()).await.unwrap().unwrap();
-        let plain = vault.open_grant(&grant.grant_id, &grant.scope, &grant.sealed()).unwrap();
+        let plain = vault_arc.open_grant(&grant.grant_id, &grant.scope, &grant.sealed()).unwrap();
         let env_map: HashMap<String, String> = serde_json::from_slice(&plain).unwrap();
         assert_eq!(env_map.get("AUTHORIZATION").map(String::as_str), Some("tok_super_secret_999"));
         assert_eq!(env_map.get("HTTP_HEADER:X-Tenant").map(String::as_str), Some("kira-main"));
