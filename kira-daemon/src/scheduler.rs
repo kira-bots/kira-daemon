@@ -2727,6 +2727,7 @@ impl RoutineScheduler {
             system_prompt: sys_prompt,
             messages: history_msgs,
             tools,
+            extended_tools: Vec::new(),
             max_steps: cfg.max_steps.unwrap_or(32).clamp(1, 64),
             thinking_effort: cfg.effort.clone().or(profile.default_effort),
             ephemeral: false,

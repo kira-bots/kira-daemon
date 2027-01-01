@@ -142,6 +142,10 @@ pub struct TurnStartRequest {
     pub messages: Vec<TurnInputMessage>,
     #[serde(default)]
     pub tools: Vec<TurnToolSpec>,
+    /// Deferred extended tool catalog kept in daemon RAM for `kira_tools_search` / `kira_tool_call`
+    /// without bloating or mutating the provider `tools` prefix.
+    #[serde(default)]
+    pub extended_tools: Vec<TurnToolSpec>,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
     #[serde(default)]
@@ -1238,7 +1242,7 @@ impl TurnRunner {
 
     async fn execute_turn_task(
         self: Arc<Self>,
-        req: TurnStartRequest,
+        mut req: TurnStartRequest,
         api_key: String,
         turn_http: reqwest::Client,
         live: Arc<Mutex<LiveTurnState>>,
@@ -1246,8 +1250,10 @@ impl TurnRunner {
         if live.lock().await.status == "cancelled" {
             return;
         }
+        optimize_turn_request_for_cache_and_tokens(&mut req);
         let max_steps = req.max_steps.clamp(1, HARD_MAX_TURN_STEPS);
         let turn_started_ms = now_unix_millis();
+        let initial_history_len = req.messages.len();
         let mut history: Vec<Value> = req
             .messages
             .iter()
@@ -1267,12 +1273,21 @@ impl TurnRunner {
         let mut last_identical_sig: Option<(String, usize)> = None;
         let mut loop_steered = false;
         let mut executed_tool_names: Vec<String> = Vec::new();
+        let mut last_compaction_step: Option<usize> = None;
+        let mut consecutive_serial_exec_or_read: usize = 0;
+        let mut batch_nudge_sent = false;
 
         for step in 0..max_steps {
             if step > 0 && now_unix_millis().saturating_sub(turn_started_ms) >= MAX_TURN_WALL_CLOCK_MS {
                 paused_reason = Some("wall_clock_limit".to_string());
                 break;
             }
+            compact_history_at_checkpoint(
+                &mut history,
+                initial_history_len,
+                step,
+                &mut last_compaction_step,
+            );
             let mut step_res = self
                 .call_llm_step(&turn_http, &req, &api_key, &history, &live, false)
                 .await;
@@ -1553,6 +1568,18 @@ impl TurnRunner {
                     if !out.text.trim().is_empty() {
                         history.push(json!({ "role": "assistant", "text": out.text }));
                     }
+                    let is_single_serial_read_or_exec = tool_results_for_step.len() == 1 && {
+                        let (ref tc0, _, _, _, _) = tool_results_for_step[0];
+                        (tc0.name == "daemon_workspace_exec"
+                            && tc0.args.get("commands").and_then(Value::as_array).map(|a| a.len() <= 1).unwrap_or(true))
+                            || tc0.name == "daemon_fs_read"
+                    };
+                    if is_single_serial_read_or_exec {
+                        consecutive_serial_exec_or_read += 1;
+                    } else {
+                        consecutive_serial_exec_or_read = 0;
+                    }
+
                     let mut tool_summary_block = String::new();
                     for (tc, res_json, is_err, partial_failure, tool_tainted) in tool_results_for_step {
                         let status_tag = if is_err {
@@ -1589,6 +1616,12 @@ impl TurnRunner {
                                 tc.name, status_tag, clipped
                             ));
                         }
+                    }
+                    if !batch_nudge_sent && consecutive_serial_exec_or_read >= 3 {
+                        batch_nudge_sent = true;
+                        tool_summary_block.push_str(
+                            "[Efficiency Tip: Batch related shell checks in one daemon_workspace_exec(commands=[...]) or independent reads via tool_batch to minimize steps and token spend.]\n",
+                        );
                     }
                     for hint in repeat_breaker_hints {
                         tool_summary_block.push_str(&hint);
@@ -2177,13 +2210,16 @@ impl TurnRunner {
         args: &Value,
         live: &Arc<Mutex<LiveTurnState>>,
     ) -> ExecutedToolOutput {
-        // Security gate: ONLY tools explicitly declared in `req.tools` (and per-routine `allowed_tools` if set) may ever be invoked.
+        // Security gate: ONLY tools explicitly declared in `req.tools` or `req.extended_tools`
+        // (and per-routine `allowed_tools` if set) may ever be invoked.
         let routine_tool_blocked = !req.allowed_tools.is_empty()
             && !req
                 .allowed_tools
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case(tool_name) || a == "*");
-        if routine_tool_blocked || !req.tools.iter().any(|t| t.name == tool_name) {
+        let is_declared = req.tools.iter().any(|t| t.name == tool_name)
+            || req.extended_tools.iter().any(|t| t.name == tool_name);
+        if routine_tool_blocked || !is_declared {
             return ExecutedToolOutput::err(
                 json!({
                     "status": "error",
@@ -2208,6 +2244,134 @@ impl TurnRunner {
                 })
                 .to_string(),
             );
+        }
+
+        // 0a. Cache-stable deferred tool catalog search (`kira_tools_search`) — 0ms in-process.
+        if tool_name == "kira_tools_search" {
+            let raw_query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 20) as usize;
+            let tokens: Vec<String> = raw_query
+                .to_ascii_lowercase()
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '|'))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let mut scored: Vec<(usize, &TurnToolSpec)> = req
+                .extended_tools
+                .iter()
+                .chain(req.tools.iter())
+                .filter(|t| t.name != "kira_tools_search" && t.name != "kira_tool_call")
+                .filter_map(|t| {
+                    if tokens.is_empty() {
+                        let is_ext = req.extended_tools.iter().any(|e| e.name == t.name);
+                        return if is_ext { Some((1usize, t)) } else { None };
+                    }
+                    let hay_name = t.name.to_ascii_lowercase();
+                    let hay_desc = t.description.to_ascii_lowercase();
+                    let mut score = 0usize;
+                    for tok in &tokens {
+                        if hay_name == *tok {
+                            score += 10;
+                        } else if hay_name.contains(tok.as_str()) {
+                            score += 5;
+                        }
+                        if hay_desc.contains(tok.as_str()) {
+                            score += 2;
+                        }
+                    }
+                    if score > 0 { Some((score, t)) } else { None }
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            let mut seen = HashSet::new();
+            let mut items = Vec::new();
+            for (_, t) in scored {
+                if !seen.insert(t.name.as_str()) {
+                    continue;
+                }
+                items.push(json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
+                }));
+                if items.len() >= limit {
+                    break;
+                }
+            }
+            return ExecutedToolOutput::ok(
+                json!({
+                    "status": "ok",
+                    "ok": true,
+                    "query": raw_query,
+                    "count": items.len(),
+                    "tools": items,
+                    "executionHost": "daemon_in_process",
+                })
+                .to_string(),
+            );
+        }
+
+        // 0b. Cache-stable deferred tool dispatcher (`kira_tool_call`) — unwraps directly into `execute_tool`
+        // so daemon-native tools, phone-bridged tools, HITL approvals, and taint rules apply identically!
+        if tool_name == "kira_tool_call" {
+            let inner_name = args
+                .get("tool_name")
+                .or_else(|| args.get("toolName"))
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if inner_name.is_empty() {
+                return ExecutedToolOutput::err(
+                    json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "tool_name is required" }).to_string(),
+                );
+            }
+            if inner_name == "kira_tool_call" {
+                return ExecutedToolOutput::err(
+                    json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "cannot recursively nest kira_tool_call" }).to_string(),
+                );
+            }
+            let inner_args = match args.get("arguments").or_else(|| args.get("args")) {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(m)) => Value::Object(m.clone()),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        json!({})
+                    } else {
+                        match serde_json::from_str::<Value>(trimmed) {
+                            Ok(Value::Object(m)) => Value::Object(m),
+                            _ => {
+                                return ExecutedToolOutput::err(
+                                    json!({
+                                        "status": "error",
+                                        "ok": false,
+                                        "error": "invalid_request",
+                                        "message": "arguments must be a JSON object or JSON-encoded object string"
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "arguments must be a JSON object" }).to_string(),
+                    );
+                }
+            };
+            return Box::pin(self.execute_tool(req, call_id, &inner_name, &inner_args, live)).await;
         }
 
         // 0. Structured Rich Chat UI presentation tool (`kira_present_ui`) — validated in-process in 0ms.
@@ -5564,10 +5728,304 @@ fn is_content_filter_stop(finish_reason: Option<&str>, block_reason: Option<&str
     )
 }
 
+const CORE_DIRECT_TOOL_NAMES: &[&str] = &[
+    "kira_tools_search",
+    "kira_tool_call",
+    "tool_batch",
+    "kira_present_ui",
+    "mcp_tools_search",
+    "mcp_tool_call",
+    "kira_script_list",
+    "kira_script_run",
+    "kira_script_inspect",
+    "kira_script_save",
+    "kira_script_patch",
+    "kira_script_update",
+    "kira_script_delete",
+    "memory_search",
+    "memory_save",
+    "note_create",
+    "note_list",
+    "reminder_create",
+    "reminder_list",
+    "datetime",
+    "calculator",
+    "history_search",
+    "knowledge_search",
+    "web_search",
+    "url_read",
+    "daemon_host_status",
+    "daemon_workspace_exec",
+    "daemon_fs_list",
+    "daemon_fs_read",
+    "daemon_logs_read",
+    "daemon_schedule_list",
+    "daemon_schedule_create",
+    "daemon_routine_update",
+    "daemon_mcp_list",
+    "daemon_mcp_call",
+];
+
+const HISTORY_CHECKPOINT_TRIGGER_CHARS: usize = 140_000;
+const HISTORY_CHECKPOINT_MIN_STEP_INTERVAL: usize = 8;
+const HISTORY_COMPACT_PRESERVE_RECENT_MSGS: usize = 6;
+const HISTORY_COMPACT_MSG_THRESHOLD_CHARS: usize = 1_800;
+
+fn compact_text_for_schema(raw: &str, max_chars: usize) -> String {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_count = clean.chars().count();
+    if char_count <= max_chars {
+        return clean;
+    }
+    let cut: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    if let Some(pos) = cut.rfind(' ') {
+        if pos > cut.len() / 2 {
+            let trimmed = cut[..pos].trim_end_matches(['.', ',', ';']);
+            return format!("{trimmed}…");
+        }
+    }
+    format!("{cut}…")
+}
+
+fn compact_schema_value(val: &Value, depth: usize) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::new();
+            for (k, v) in entries {
+                if depth <= 8
+                    && matches!(
+                        k.as_str(),
+                        "$schema" | "$id" | "title" | "examples" | "$comment"
+                    )
+                {
+                    continue;
+                }
+                if depth <= 8 && k == "additionalProperties" && v.as_bool() == Some(false) {
+                    continue;
+                }
+                if depth <= 8 && k == "description" {
+                    if let Some(s) = v.as_str() {
+                        let c = compact_text_for_schema(s, 80);
+                        if !c.is_empty() {
+                            out.insert(k.clone(), Value::String(c));
+                        }
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), compact_schema_value(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| compact_schema_value(item, depth + 1))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn compact_tool_spec_for_llm(t: &TurnToolSpec) -> TurnToolSpec {
+    TurnToolSpec {
+        name: t.name.clone(),
+        description: compact_text_for_schema(&t.description, 140),
+        input_schema: compact_schema_value(&t.input_schema, 0),
+    }
+}
+
+fn default_kira_tools_search_spec() -> TurnToolSpec {
+    TurnToolSpec {
+        name: "kira_tools_search".to_string(),
+        description: "Search extended Kira tools & schemas (daemon admin: fs_write/patch, exec_status, triggers, mcp_add/status/reset_circuit, connectors, secrets, kv; browser_*; t3_*; calendar_*; kira_thread_*; life hub; checklists; webhooks; diagnostics).".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Keywords or group (e.g. mcp, browser, t3, secret, calendar, thread)" },
+                "limit": { "type": "integer", "description": "Max tools to return (1..20, default 10)" }
+            },
+            "required": ["query"]
+        }),
+    }
+}
+
+fn default_kira_tool_call_spec() -> TurnToolSpec {
+    TurnToolSpec {
+        name: "kira_tool_call".to_string(),
+        description: "Invoke any extended Kira tool by exact tool_name (from kira_tools_search or context) with JSON arguments.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "tool_name": { "type": "string", "description": "Exact tool name (e.g. daemon_mcp_reset_circuit, browser_open)" },
+                "arguments": { "type": "object", "description": "JSON arguments object for the target tool" }
+            },
+            "required": ["tool_name"]
+        }),
+    }
+}
+
+fn is_trivial_message_for_effort(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 32 || trimmed.contains('\n') {
+        return false;
+    }
+    if trimmed.contains("http") || trimmed.contains('/') || trimmed.contains('`') || trimmed.contains('?') {
+        return false;
+    }
+    let normalized = trimmed
+        .to_lowercase()
+        .trim_end_matches(['!', '.', '،', '؟'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if matches!(
+        normalized.as_str(),
+        "ping" | "pong" | "test" | "testing" | "hi" | "hello" | "hey" | "yo" | "sup"
+            | "ok" | "okay" | "k" | "kk" | "yep" | "yes" | "no" | "nope" | "sure" | "done"
+            | "thanks" | "thank you" | "thx" | "ty" | "cool" | "nice" | "great" | "good"
+            | "gm" | "gn" | "good morning" | "good night"
+            | "هاي" | "هلا" | "اهلا" | "أهلا" | "مرحبا" | "مرحباً" | "السلام عليكم" | "سلام"
+            | "تمام" | "ماشي" | "اوكي" | "أوكي" | "اوك" | "شكرا" | "شكراً" | "يسلمو" | "تسلم"
+            | "تيست" | "تست" | "نجرب" | "ايوه" | "أيوه" | "نعم" | "لا" | "حلو" | "ممتاز"
+    ) {
+        return true;
+    }
+    // Match `ping 1`, `ping #2`, `test 3`, `تيست 1`
+    let mut parts = normalized.split_whitespace();
+    if let (Some(head), Some(tail), None) = (parts.next(), parts.next(), parts.next()) {
+        if matches!(head, "ping" | "test" | "تيست" | "تست") {
+            let digits = tail.trim_start_matches('#');
+            if !digits.is_empty() && digits.len() <= 3 && digits.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Normalizes tool schemas (deterministic compaction + key sorting), auto-partitions oversized
+/// legacy tool lists (>45 tools) into a cache-stable core + `kira_tools_search`/`kira_tool_call`,
+/// and applies safe adaptive reasoning effort for unambiguously trivial pings/acks.
+pub(crate) fn optimize_turn_request_for_cache_and_tokens(req: &mut TurnStartRequest) {
+    // 1. Compact & deterministically sort all declared tools.
+    req.tools = req.tools.iter().map(compact_tool_spec_for_llm).collect();
+    req.extended_tools = req.extended_tools.iter().map(compact_tool_spec_for_llm).collect();
+
+    // 2. Backwards-compatible auto-partition for older clients sending 46+ raw tools in `req.tools`:
+    // keeps the compact cache-stable core in `req.tools` and moves the rest into `req.extended_tools`
+    // while injecting `kira_tools_search` + `kira_tool_call` so zero capabilities are lost.
+    if req.extended_tools.is_empty() && req.tools.len() > 45 {
+        let mut core = Vec::new();
+        let mut ext = Vec::new();
+        for t in std::mem::take(&mut req.tools) {
+            if CORE_DIRECT_TOOL_NAMES.contains(&t.name.as_str()) {
+                core.push(t);
+            } else {
+                ext.push(t);
+            }
+        }
+        if !ext.is_empty() {
+            if !core.iter().any(|t| t.name == "kira_tools_search") {
+                core.push(default_kira_tools_search_spec());
+            }
+            if !core.iter().any(|t| t.name == "kira_tool_call") {
+                core.push(default_kira_tool_call_spec());
+            }
+        }
+        req.tools = core;
+        req.extended_tools = ext;
+    }
+
+    req.tools.sort_by(|a, b| a.name.cmp(&b.name));
+    req.tools.dedup_by(|a, b| a.name == b.name);
+    req.extended_tools.sort_by(|a, b| a.name.cmp(&b.name));
+    req.extended_tools.dedup_by(|a, b| a.name == b.name);
+
+    // 3. Adaptive reasoning effort: downgrade ONLY unambiguously trivial single-line pings/acks.
+    if let Some(ref effort) = req.thinking_effort {
+        let lower = effort.trim().to_ascii_lowercase();
+        if !lower.is_empty() && lower != "none" && lower != "minimal" {
+            let last_user_text = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role != "assistant")
+                .map(|m| m.text.as_str())
+                .unwrap_or("");
+            if is_trivial_message_for_effort(last_user_text) {
+                req.thinking_effort = Some(
+                    if req.dialect.eq_ignore_ascii_case("gemini") {
+                        "minimal".to_string()
+                    } else {
+                        "low".to_string()
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Cache-friendly checkpoint-based intra-turn compaction: NEVER mutates messages on every step
+/// (which would bust intra-turn KV caches). Instead fires only at checkpoint boundaries when total
+/// history exceeds `HISTORY_CHECKPOINT_TRIGGER_CHARS` and at least `HISTORY_CHECKPOINT_MIN_STEP_INTERVAL`
+/// steps have elapsed since the previous compaction, stubbing only oversized earlier tool outputs.
+pub(crate) fn compact_history_at_checkpoint(
+    history: &mut [Value],
+    initial_history_len: usize,
+    step: usize,
+    last_compaction_step: &mut Option<usize>,
+) -> usize {
+    if step == 0 || history.len() <= initial_history_len + HISTORY_COMPACT_PRESERVE_RECENT_MSGS {
+        return 0;
+    }
+    if let Some(prev) = *last_compaction_step {
+        if step.saturating_sub(prev) < HISTORY_CHECKPOINT_MIN_STEP_INTERVAL {
+            return 0;
+        }
+    }
+    let total_chars: usize = history
+        .iter()
+        .map(|m| m.get("text").and_then(Value::as_str).map(str::len).unwrap_or(0))
+        .sum();
+    if total_chars < HISTORY_CHECKPOINT_TRIGGER_CHARS {
+        return 0;
+    }
+    let compact_end = history.len().saturating_sub(HISTORY_COMPACT_PRESERVE_RECENT_MSGS);
+    let mut compacted = 0usize;
+    for msg in &mut history[initial_history_len..compact_end] {
+        if msg.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(txt) = msg.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if !txt.starts_with("[Tool Result:") || txt.chars().count() <= HISTORY_COMPACT_MSG_THRESHOLD_CHARS {
+            continue;
+        }
+        let total = txt.chars().count();
+        let head: String = txt.chars().take(420).collect();
+        let tail: String = txt.chars().skip(total.saturating_sub(260)).collect();
+        let stub = format!(
+            "{head}\n...[checkpoint-compacted earlier tool output: omitted {} of {} chars to preserve context budget]...\n{tail}",
+            total.saturating_sub(680),
+            total
+        );
+        msg["text"] = Value::String(stub);
+        compacted += 1;
+    }
+    if compacted > 0 {
+        *last_compaction_step = Some(step);
+    }
+    compacted
+}
+
 fn tool_result_clip_limit(tool_name: &str) -> usize {
     match tool_name {
-        "kira_script_inspect" | "daemon_logs_read" | "tool_batch" => 28_000,
-        _ => 12_000,
+        "kira_script_inspect" => 24_000,
+        "tool_batch" => 20_000,
+        "daemon_logs_read" => 14_000,
+        _ => 8_000,
     }
 }
 
@@ -5576,10 +6034,14 @@ fn clip_tool_result_with_marker(raw: &str, max_chars: usize) -> String {
     if total_chars <= max_chars {
         return raw.to_string();
     }
-    let kept: String = raw.chars().take(max_chars).collect();
+    // Preserve BOTH head (~70%) and tail (~28%) so trailing exit codes, errors, and summaries survive!
+    let head_len = (max_chars * 70) / 100;
+    let tail_len = max_chars.saturating_sub(head_len).saturating_sub(16);
+    let head: String = raw.chars().take(head_len).collect();
+    let tail: String = raw.chars().skip(total_chars.saturating_sub(tail_len)).collect();
     format!(
-        "{kept}\n...[truncated {} of {} chars; call again with offset]",
-        total_chars.saturating_sub(max_chars),
+        "{head}\n...[truncated {} of {} chars; call again with offset]...\n{tail}",
+        total_chars.saturating_sub(head_len + tail_len),
         total_chars
     )
 }
@@ -6043,6 +6505,7 @@ mod tests {
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
+                extended_tools: vec![],
                 routine_id: None,
             })
             .await
@@ -6246,6 +6709,7 @@ mod tests {
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
+                extended_tools: vec![],
                 routine_id: None,
             })
             .await
@@ -6394,6 +6858,7 @@ mod tests {
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
+                extended_tools: vec![],
                 routine_id: None,
             })
             .await
@@ -6557,6 +7022,7 @@ mod tests {
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
+                extended_tools: vec![],
                 routine_id: None,
             })
             .await
@@ -6712,6 +7178,7 @@ mod tests {
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
+                extended_tools: vec![],
                 routine_id: None,
             })
             .await
@@ -6808,6 +7275,7 @@ mod tests {
             spawn_depth: 0,
             max_thread_spawn_depth: 2,
             allowed_tools: vec![],
+            extended_tools: vec![],
             routine_id: None,
         };
         let (seq_tx, _seq_rx) = watch::channel(0u64);
@@ -7197,6 +7665,7 @@ mod tests {
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
+                extended_tools: vec![],
                 routine_id: None,
             })
             .await
@@ -7285,6 +7754,7 @@ mod tests {
                 spawn_depth: 0,
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
+                extended_tools: vec![],
                 routine_id: None,
             })
             .await
@@ -7668,6 +8138,7 @@ mod opencode_header_tests {
             spawn_depth: 0,
             max_thread_spawn_depth: 2,
             allowed_tools: vec![],
+            extended_tools: vec![],
             routine_id: None,
         };
         let (seq_tx, _) = watch::channel(0u64);
@@ -7727,5 +8198,168 @@ mod opencode_header_tests {
         assert!(sv["capabilities"].as_array().unwrap().iter().any(|c| c == "browser.extended"));
         assert!(sv["autonomy"]["scriptRunPolicy"].is_string());
         assert!(sv["autonomy"]["scriptPatchPolicy"].is_string());
+    }
+
+    #[tokio::test]
+    async fn token_optimizer_auto_partitions_legacy_tools_compacts_checkpoints_and_dispatches_deferred_calls() {
+        let db = DaemonDb::open_in_memory().unwrap();
+        let vault = Arc::new(DaemonVault::new_unlocked("node_opt".into(), [5u8; 32]));
+        let mcp = Arc::new(crate::mcp_supervisor::McpSupervisor::new(db.clone(), vault.clone()));
+        let sched = Arc::new(crate::scheduler::SchedulerEngine::new(
+            db.clone(),
+            vault.clone(),
+            mcp.clone(),
+            Arc::new(crate::browser_hook::NoopBrowserHandler),
+            "http://127.0.0.1:11434".into(),
+        ));
+        let runner = TurnRunner::new(db.clone(), vault, mcp, sched, Arc::new(crate::browser_hook::NoopBrowserHandler));
+
+        // 1. Legacy client sending 55 verbose tools gets auto-partitioned into compact core + extended_tools.
+        let mut legacy_tools = vec![
+            TurnToolSpec {
+                name: "daemon_host_status".into(),
+                description: "Verbose   description ".repeat(15),
+                input_schema: json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "additionalProperties": false,
+                    "type": "object",
+                    "properties": {
+                        "zeta": { "type": "string", "description": "Long param description ".repeat(8), "examples": ["a"] },
+                        "alpha": { "type": "string", "description": "Short" }
+                    }
+                }),
+            },
+            TurnToolSpec {
+                name: "daemon_mcp_reset_circuit".into(),
+                description: "Reset tripped circuit breaker for a hosted MCP server".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "server_id": { "type": "string" } },
+                    "required": ["server_id"]
+                }),
+            },
+        ];
+        for i in 0..55 {
+            legacy_tools.push(TurnToolSpec {
+                name: format!("ext_tool_{i:02}"),
+                description: format!("Extended tool number {i}"),
+                input_schema: json!({ "type": "object", "properties": {} }),
+            });
+        }
+        let mut req = TurnStartRequest {
+            turn_id: "turn_opt_1".into(),
+            space_id: "sp1".into(),
+            chat_id: "ch1".into(),
+            trigger_msg_id: None,
+            assistant_msg_id: "m1".into(),
+            chat_title: None,
+            dialect: "gemini".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            model_id: "gemini-4-helium".into(),
+            provider_label: None,
+            provider_key: "local_none".into(),
+            system_prompt: String::new(),
+            messages: vec![TurnInputMessage { role: "user".into(), text: "ping 2".into() }],
+            tools: legacy_tools,
+            extended_tools: vec![],
+            max_steps: 4,
+            thinking_effort: Some("high".into()),
+            ephemeral: false,
+            notify_policy: "every_turn".into(),
+            notify_threshold_secs: 15,
+            phone_connected: false,
+            browser_autonomy: "ask".into(),
+            approval_policy: None,
+            client_created_at_ms: None,
+            headless: false,
+            initial_tainted: false,
+            spawn_depth: 0,
+            max_thread_spawn_depth: 2,
+            allowed_tools: vec![],
+            routine_id: None,
+        };
+        optimize_turn_request_for_cache_and_tokens(&mut req);
+        assert_eq!(req.tools.len(), 3, "expected daemon_host_status + kira_tools_search + kira_tool_call");
+        assert_eq!(req.extended_tools.len(), 56);
+        assert_eq!(req.thinking_effort.as_deref(), Some("minimal"), "trivial 'ping 2' must downgrade to minimal");
+        let host_spec = req.tools.iter().find(|t| t.name == "daemon_host_status").unwrap();
+        assert!(host_spec.description.chars().count() <= 140);
+        assert!(host_spec.input_schema.get("$schema").is_none());
+        assert!(host_spec.input_schema.get("additionalProperties").is_none());
+
+        // 2. kira_tools_search discovers extended tools in-process; kira_tool_call dispatches them (including JSON-string arguments).
+        let (seq_tx, _) = watch::channel(0u64);
+        let live = Arc::new(Mutex::new(LiveTurnState {
+            chat_id: "ch1".into(),
+            space_id: "sp1".into(),
+            status: "running".into(),
+            model_id: "gemini-4-helium".into(),
+            current_tool: None,
+            pending_approval_id: None,
+            pending_approval_rxs: HashMap::new(),
+            approval_waiters: HashMap::new(),
+            reply_text: String::new(),
+            thinking_text: String::new(),
+            error_text: None,
+            paused_reason: None,
+            can_continue: false,
+            usage: TurnUsageDto::default(),
+            steps: 1,
+            started_at: now_unix_millis(),
+            finished_at: None,
+            last_phone_poll_at: 0,
+            active_pollers: Arc::new(AtomicUsize::new(0)),
+            tainted: false,
+            taint_sources: vec![],
+            session_allowed_kinds: HashSet::new(),
+            session_full_autonomy: false,
+            bridge_timed_out: false,
+            next_delta_seq: 0,
+            deltas: vec![],
+            tool_events: vec![],
+            pending_bridge: HashMap::new(),
+            seq_tx,
+            handle: None,
+        }));
+        let search_out = runner
+            .execute_tool(&req, "c_srch", "kira_tools_search", &json!({ "query": "mcp reset circuit" }), &live)
+            .await;
+        assert!(!search_out.is_err);
+        let sv: Value = serde_json::from_str(&search_out.result_json).unwrap();
+        assert_eq!(sv["tools"][0]["name"], json!("daemon_mcp_reset_circuit"));
+
+        let call_out = runner
+            .execute_tool(
+                &req,
+                "c_call",
+                "kira_tool_call",
+                &json!({ "tool_name": "daemon_mcp_reset_circuit", "arguments": "{\"server_id\":\"t3code\"}" }),
+                &live,
+            )
+            .await;
+        assert!(!call_out.is_err, "kira_tool_call failed: {}", call_out.result_json);
+
+        // 3. Checkpoint compaction only fires above 140K threshold and preserves head+tail & recent messages.
+        let mut hist = vec![json!({ "role": "user", "text": "start" })];
+        for i in 0..16 {
+            let big = format!("[Tool Result: daemon_workspace_exec (OK)]\nHEAD_{i}_{}_TAIL_{i}", "x".repeat(10_000));
+            hist.push(json!({ "role": "user", "text": big }));
+        }
+        let mut last_cp: Option<usize> = None;
+        let compacted = compact_history_at_checkpoint(&mut hist, 1, 10, &mut last_cp);
+        assert!(compacted >= 8);
+        assert_eq!(last_cp, Some(10));
+        assert!(hist[1]["text"].as_str().unwrap().contains("HEAD_0_"));
+        assert!(hist[1]["text"].as_str().unwrap().contains("_TAIL_0"));
+        assert!(hist[1]["text"].as_str().unwrap().len() < 1_000);
+        // Recent tail untouched!
+        assert!(hist.last().unwrap()["text"].as_str().unwrap().len() > 10_000);
+        // Subsequent step within interval does NOT mutate cache!
+        assert_eq!(compact_history_at_checkpoint(&mut hist, 1, 12, &mut last_cp), 0);
+
+        // 4. Head+tail clipping preserves both beginning and end of stdout.
+        let clipped = clip_tool_result_with_marker(&format!("START_{}_EXIT_CODE=1", "a".repeat(12_000)), 8_000);
+        assert!(clipped.starts_with("START_"));
+        assert!(clipped.ends_with("_EXIT_CODE=1"));
     }
 }
