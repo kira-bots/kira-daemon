@@ -8205,11 +8205,10 @@ mod opencode_header_tests {
         let db = DaemonDb::open_in_memory().unwrap();
         let vault = Arc::new(DaemonVault::new_unlocked("node_opt".into(), [5u8; 32]));
         let mcp = Arc::new(crate::mcp_supervisor::McpSupervisor::new(db.clone(), vault.clone()));
-        let sched = Arc::new(crate::scheduler::SchedulerEngine::new(
+        let sched = Arc::new(RoutineScheduler::new(
             db.clone(),
             vault.clone(),
             mcp.clone(),
-            Arc::new(crate::browser_hook::NoopBrowserHandler),
             "http://127.0.0.1:11434".into(),
         ));
         let runner = TurnRunner::new(db.clone(), vault, mcp, sched, Arc::new(crate::browser_hook::NoopBrowserHandler));

@@ -914,7 +914,7 @@ impl McpSupervisor {
                         "remote MCP HTTP 404 (session expired) on {method}"
                     )));
                 }
-                HttpExchangeOutcome::Unauthorized(detail)
+                HttpExchangeOutcome::Unauthorized(_detail)
                     if can_refresh_oauth && has_oauth_refresh_config(&vaulted) =>
                 {
                     can_refresh_oauth = false;
