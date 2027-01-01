@@ -1268,13 +1268,14 @@ async fn dispatch_rpc(
             Ok(json!({ "ok": true, "servers": out, "count": out.len() }))
         }
         "mcp.reset_circuit" => {
-            let server_id = required_str(&params, "server_id", "serverId")?;
+            let server_id = required_str_any(&params, &["server_id", "serverId", "id"])?;
+            state.mcp.stop_server(server_id).await;
             let reset = state
                 .db
                 .reset_mcp_circuit(server_id.to_string())
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-            Ok(json!({ "reset": reset }))
+            Ok(json!({ "ok": true, "serverId": server_id, "reset": reset }))
         }
         "mcp.initialize" => {
             let server_id = required_str(&params, "server_id", "serverId")?;
@@ -3148,6 +3149,55 @@ pub(crate) async fn handle_mcp_upsert_server(
     {
         has_secret_payload = true;
         env_map.insert("AUTHORIZATION".to_string(), tok.to_string());
+    }
+    if let Some(rt) = params
+        .get("oauth_refresh_token")
+        .or_else(|| params.get("oauthRefreshToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        has_secret_payload = true;
+        env_map.insert("OAUTH_REFRESH_TOKEN".to_string(), rt.to_string());
+    }
+    if let Some(cid) = params
+        .get("oauth_client_id")
+        .or_else(|| params.get("oauthClientId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        has_secret_payload = true;
+        env_map.insert("OAUTH_CLIENT_ID".to_string(), cid.to_string());
+    }
+    if let Some(te) = params
+        .get("oauth_token_endpoint")
+        .or_else(|| params.get("oauthTokenEndpoint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        has_secret_payload = true;
+        env_map.insert("OAUTH_TOKEN_ENDPOINT".to_string(), te.to_string());
+    }
+    if let Some(res_url) = params
+        .get("oauth_resource")
+        .or_else(|| params.get("oauthResource"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        has_secret_payload = true;
+        env_map.insert("OAUTH_RESOURCE".to_string(), res_url.to_string());
+    }
+    if let Some(exp_ms) = params
+        .get("oauth_expires_at_ms")
+        .or_else(|| params.get("oauthExpiresAtMs"))
+        .and_then(Value::as_i64)
+        .filter(|&ms| ms > 0)
+    {
+        has_secret_payload = true;
+        env_map.insert("OAUTH_EXPIRES_AT_MS".to_string(), exp_ms.to_string());
     }
     let now = now_unix_millis();
     if has_secret_payload && !env_map.is_empty() {

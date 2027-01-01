@@ -1,8 +1,8 @@
 use crate::crypto::{compute_mcp_tool_digest, DaemonVault};
-use crate::db::{DaemonDb, HostedMcpServerRow};
+use crate::db::{DaemonDb, HostedMcpServerRow, VaultGrantRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,8 +13,21 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 pub const MAX_STDIO_LINE_BYTES: usize = 512 * 1024; // 512 KiB hard line cap
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap for large HTTP tool catalogs (67+ tools)
+pub const MAX_LIST_PAGES: usize = 20;
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CIRCUIT_BREAKER_THRESHOLD: i64 = 5;
+const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+    "2026-07-28",
+];
+const HTTP_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_ERROR_BODY_MAX_BYTES: usize = 4 * 1024;
+const OAUTH_PROACTIVE_REFRESH_SKEW_MS: i64 = 60_000;
 
 /// Strictly allowlisted base environment variables inherited by supervised stdio MCP children.
 /// Parent process secrets (API keys, cloud credentials, KIRA_* secrets) are NEVER inherited.
@@ -96,8 +109,17 @@ impl Drop for StdioProcess {
     }
 }
 
+#[derive(Default, Clone)]
+struct HttpSessionState {
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    initialized: bool,
+}
+
 struct ServerSlot {
     process: Mutex<Option<StdioProcess>>,
+    http_session: Mutex<HttpSessionState>,
+    http_init_lock: Mutex<()>,
     /// Cached `tool_name -> canonical SHA-256 digest` from the latest `tools/list`.
     tool_digests: Mutex<HashMap<String, String>>,
 }
@@ -106,9 +128,20 @@ impl ServerSlot {
     fn new() -> Self {
         Self {
             process: Mutex::new(None),
+            http_session: Mutex::new(HttpSessionState::default()),
+            http_init_lock: Mutex::new(()),
             tool_digests: Mutex::new(HashMap::new()),
         }
     }
+}
+
+enum HttpExchangeOutcome {
+    Result {
+        value: Value,
+        session_id: Option<String>,
+    },
+    SessionExpired,
+    Unauthorized(String),
 }
 
 /// Universal `stdio` & remote HTTP MCP supervisor hosted inside `kira-daemon`.
@@ -149,7 +182,7 @@ impl McpSupervisor {
             .clone()
     }
 
-    /// Terminates and drops any running child process for `server_id`.
+    /// Terminates and drops any running child process and cached HTTP session for `server_id`.
     pub async fn stop_server(&self, server_id: &str) {
         let slot = {
             let map = self.slots.lock().await;
@@ -161,6 +194,7 @@ impl McpSupervisor {
                 proc.terminate_group();
                 let _ = proc.child.wait().await;
             }
+            *slot.http_session.lock().await = HttpSessionState::default();
             slot.tool_digests.lock().await.clear();
         }
     }
@@ -230,16 +264,17 @@ impl McpSupervisor {
     pub async fn initialize(&self, server_id: &str) -> Result<Value, McpSupervisorError> {
         let server = self.load_server(server_id).await?;
         let params = json!({
-            "protocolVersion": "2025-11-25",
+            "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {
                 "name": "kira-daemon",
                 "version": crate::config::DAEMON_VERSION
             }
         });
-        let res = self
-            .send_rpc(&server, "initialize", params, false)
-            .await;
+        let res = match server.transport.as_str() {
+            "http" | "sse" | "streamable_http" => self.perform_http_initialize(&server).await,
+            _ => self.send_rpc(&server, "initialize", params, false).await,
+        };
         match res {
             Ok(val) => {
                 let _ = self
@@ -257,59 +292,79 @@ impl McpSupervisor {
 
     pub async fn list_tools(&self, server_id: &str) -> Result<Vec<McpToolInfo>, McpSupervisorError> {
         let server = self.load_server(server_id).await?;
-        let res = self
-            .send_rpc(&server, "tools/list", json!({}), true)
-            .await;
-        match res {
-            Ok(val) => {
-                let _ = self
-                    .db
-                    .record_mcp_outcome(server_id.to_string(), true, CIRCUIT_BREAKER_THRESHOLD)
-                    .await;
-                let tools_arr = val
-                    .get("tools")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let mut out = Vec::with_capacity(tools_arr.len());
-                let mut digest_map = HashMap::new();
-                for item in tools_arr {
-                    let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let description = item
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let input_schema = item
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    let annotations = item
-                        .get("annotations")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    let digest =
-                        compute_mcp_tool_digest(name, &description, &input_schema, &annotations);
-                    digest_map.insert(name.to_string(), digest.clone());
-                    out.push(McpToolInfo {
-                        name: name.to_string(),
-                        description,
-                        input_schema,
-                        annotations,
-                        digest_sha256: digest,
-                    });
+        let mut out = Vec::new();
+        let mut digest_map = HashMap::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+
+        for page in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                None => json!({}),
+                Some(c) => json!({ "cursor": c }),
+            };
+            let res = self
+                .send_rpc_with_reinit(&server, "tools/list", params, true, page == 0)
+                .await;
+            let val = match res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.record_transport_failure(server_id, &err).await;
+                    return Err(err);
                 }
-                let slot = self.slot_for(server_id).await;
-                *slot.tool_digests.lock().await = digest_map;
-                Ok(out)
+            };
+            let tools_arr = val
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for item in tools_arr {
+                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let description = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let input_schema = item
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let annotations = item
+                    .get("annotations")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let digest =
+                    compute_mcp_tool_digest(name, &description, &input_schema, &annotations);
+                digest_map.insert(name.to_string(), digest.clone());
+                out.push(McpToolInfo {
+                    name: name.to_string(),
+                    description,
+                    input_schema,
+                    annotations,
+                    digest_sha256: digest,
+                });
             }
-            Err(err) => {
-                self.record_transport_failure(server_id, &err).await;
-                Err(err)
+            let next = val
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match next {
+                Some(nc) if seen_cursors.insert(nc.to_string()) => {
+                    cursor = Some(nc.to_string());
+                }
+                _ => break,
             }
         }
+
+        let _ = self
+            .db
+            .record_mcp_outcome(server_id.to_string(), true, CIRCUIT_BREAKER_THRESHOLD)
+            .await;
+        let slot = self.slot_for(server_id).await;
+        *slot.tool_digests.lock().await = digest_map;
+        Ok(out)
     }
 
     /// Invokes a tool on a hosted MCP server with TOCTOU `expected_tool_digest` verification BEFORE dispatch.
@@ -396,6 +451,11 @@ impl McpSupervisor {
     }
 
     async fn record_transport_failure(&self, server_id: &str, err: &McpSupervisorError) {
+        tracing::warn!(
+            server_id = %server_id,
+            error = %crate::server::redact_forensic_text(&err.to_string()),
+            "hosted MCP request failed"
+        );
         // Digest mismatches and config errors are policy rejections before transport, not outages.
         if matches!(
             err,
@@ -418,23 +478,225 @@ impl McpSupervisor {
         params: Value,
         ensure_initialized: bool,
     ) -> Result<Value, McpSupervisorError> {
+        self.send_rpc_with_reinit(server, method, params, ensure_initialized, ensure_initialized)
+            .await
+    }
+
+    async fn send_rpc_with_reinit(
+        &self,
+        server: &HostedMcpServerRow,
+        method: &str,
+        params: Value,
+        ensure_initialized: bool,
+        allow_reinit: bool,
+    ) -> Result<Value, McpSupervisorError> {
         match server.transport.as_str() {
             "stdio" => {
                 self.send_stdio_rpc(server, method, params, ensure_initialized)
                     .await
             }
-            "http" | "sse" | "streamable_http" => self.send_http_rpc(server, method, params).await,
+            "http" | "sse" | "streamable_http" => {
+                self.send_http_rpc(server, method, params, ensure_initialized, allow_reinit)
+                    .await
+            }
             other => Err(McpSupervisorError::InvalidConfig(format!(
                 "unsupported MCP transport '{other}'"
             ))),
         }
     }
 
-    async fn send_http_rpc(
+    async fn load_vaulted_env_with_refresh(
         &self,
         server: &HostedMcpServerRow,
-        method: &str,
-        params: Value,
+    ) -> Result<HashMap<String, String>, McpSupervisorError> {
+        let mut env = self.load_vaulted_env(server).await?;
+        let should_refresh = env
+            .get("OAUTH_EXPIRES_AT_MS")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .map(|exp| crate::crypto::now_unix_millis() + OAUTH_PROACTIVE_REFRESH_SKEW_MS >= exp)
+            .unwrap_or(false);
+        if should_refresh && has_oauth_refresh_config(&env) {
+            if let Ok(refreshed) = self.refresh_oauth_token(server, &env).await {
+                env = refreshed;
+            }
+        }
+        Ok(env)
+    }
+
+    async fn refresh_oauth_token(
+        &self,
+        server: &HostedMcpServerRow,
+        current_env: &HashMap<String, String>,
+    ) -> Result<HashMap<String, String>, McpSupervisorError> {
+        let grant_id = server
+            .env_grant_id
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpSupervisorError::Vault("missing env_grant_id for OAuth refresh".into()))?;
+        let token_endpoint = current_env
+            .get("OAUTH_TOKEN_ENDPOINT")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpSupervisorError::Vault("missing OAUTH_TOKEN_ENDPOINT".into()))?;
+        let refresh_token = current_env
+            .get("OAUTH_REFRESH_TOKEN")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpSupervisorError::Vault("missing OAUTH_REFRESH_TOKEN".into()))?;
+        let client_id = current_env
+            .get("OAUTH_CLIENT_ID")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpSupervisorError::Vault("missing OAUTH_CLIENT_ID".into()))?;
+
+        let (parsed_url, pinned_addrs) = validate_and_resolve_remote_mcp_url(token_endpoint).await?;
+        let client = self.build_pinned_http_client(&parsed_url, &pinned_addrs)?;
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", refresh_token),
+        ];
+        if let Some(res_url) = current_env
+            .get("OAUTH_RESOURCE")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            form.push(("resource", res_url));
+        }
+
+        let resp = client
+            .post(parsed_url)
+            .header("Accept", "application/json")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| McpSupervisorError::Io(format!("OAuth refresh request failed: {e}")))?;
+        let status = resp.status();
+        let body_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| McpSupervisorError::Io(format!("OAuth refresh read failed: {e}")))?;
+        if !status.is_success() {
+            let snippet = crate::server::redact_forensic_text(
+                &String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(512)]),
+            );
+            tracing::warn!(
+                server_id = %server.server_id,
+                status = status.as_u16(),
+                detail = %snippet,
+                "MCP OAuth token refresh failed"
+            );
+            return Err(McpSupervisorError::Protocol(format!(
+                "OAuth token refresh HTTP {status}: {snippet}"
+            )));
+        }
+        let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|e| {
+            McpSupervisorError::Protocol(format!("invalid OAuth refresh JSON: {e}"))
+        })?;
+        let new_access = parsed
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpSupervisorError::Protocol("OAuth refresh response missing access_token".into()))?;
+
+        let mut updated = current_env.clone();
+        updated.insert("AUTHORIZATION".to_string(), new_access.to_string());
+        if let Some(new_refresh) = parsed
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            updated.insert("OAUTH_REFRESH_TOKEN".to_string(), new_refresh.to_string());
+        }
+        if let Some(expires_in) = parsed.get("expires_in").and_then(Value::as_i64).filter(|&s| s > 0) {
+            let exp_ms = crate::crypto::now_unix_millis().saturating_add(expires_in.saturating_mul(1000));
+            updated.insert("OAUTH_EXPIRES_AT_MS".to_string(), exp_ms.to_string());
+        }
+
+        let existing_grant = self
+            .db
+            .get_vault_grant(grant_id.clone())
+            .await
+            .map_err(|e| McpSupervisorError::Vault(e.to_string()))?
+            .ok_or_else(|| McpSupervisorError::Vault(format!("missing vault grant {grant_id}")))?;
+        let payload_bytes = serde_json::to_vec(&updated)
+            .map_err(|e| McpSupervisorError::Vault(e.to_string()))?;
+        let sealed = self
+            .vault
+            .seal_grant(&existing_grant.grant_id, &existing_grant.scope, &payload_bytes)
+            .map_err(|e| McpSupervisorError::Vault(e.to_string()))?;
+        self.db
+            .upsert_vault_grant(VaultGrantRow {
+                grant_id: existing_grant.grant_id,
+                scope: existing_grant.scope,
+                label: existing_grant.label,
+                provider_or_server: existing_grant.provider_or_server,
+                nonce_hex: sealed.nonce_hex,
+                ciphertext_b64: sealed.ciphertext_b64,
+                expires_at: existing_grant.expires_at,
+                created_at: existing_grant.created_at,
+                revoked: false,
+            })
+            .await
+            .map_err(|e| McpSupervisorError::Vault(e.to_string()))?;
+
+        tracing::info!(server_id = %server.server_id, "refreshed MCP OAuth access token");
+        Ok(updated)
+    }
+
+    fn build_pinned_http_client(
+        &self,
+        parsed_url: &reqwest::Url,
+        pinned_addrs: &[std::net::SocketAddr],
+    ) -> Result<reqwest::Client, McpSupervisorError> {
+        if let (Some(host), Some(&addr)) = (parsed_url.host_str(), pinned_addrs.first()) {
+            reqwest::Client::builder()
+                .timeout(self.call_timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve(host, addr)
+                .build()
+                .map_err(|e| McpSupervisorError::Io(e.to_string()))
+        } else {
+            Ok(self.http.clone())
+        }
+    }
+
+    async fn ensure_http_initialized(
+        &self,
+        server: &HostedMcpServerRow,
+    ) -> Result<(), McpSupervisorError> {
+        let slot = self.slot_for(&server.server_id).await;
+        if slot.http_session.lock().await.initialized {
+            return Ok(());
+        }
+        let _init_guard = slot.http_init_lock.lock().await;
+        if slot.http_session.lock().await.initialized {
+            return Ok(());
+        }
+        self.perform_http_initialize_locked(server, &slot).await?;
+        Ok(())
+    }
+
+    async fn perform_http_initialize(
+        &self,
+        server: &HostedMcpServerRow,
+    ) -> Result<Value, McpSupervisorError> {
+        let slot = self.slot_for(&server.server_id).await;
+        let _init_guard = slot.http_init_lock.lock().await;
+        *slot.http_session.lock().await = HttpSessionState::default();
+        self.perform_http_initialize_locked(server, &slot).await
+    }
+
+    async fn perform_http_initialize_locked(
+        &self,
+        server: &HostedMcpServerRow,
+        slot: &Arc<ServerSlot>,
     ) -> Result<Value, McpSupervisorError> {
         let raw_url = server
             .remote_url
@@ -442,6 +704,248 @@ impl McpSupervisor {
             .filter(|u| !u.trim().is_empty())
             .ok_or_else(|| McpSupervisorError::InvalidConfig("missing remote_url".into()))?;
         let (parsed_url, pinned_addrs) = validate_and_resolve_remote_mcp_url(raw_url).await?;
+        let client = self.build_pinned_http_client(&parsed_url, &pinned_addrs)?;
+        let mut vaulted = self.load_vaulted_env_with_refresh(server).await?;
+
+        let init_params = json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "kira-daemon",
+                "version": crate::config::DAEMON_VERSION
+            }
+        });
+
+        let mut outcome = self
+            .exchange_http_rpc_once(
+                &client,
+                &parsed_url,
+                &vaulted,
+                "initialize",
+                init_params.clone(),
+                None,
+                MCP_PROTOCOL_VERSION,
+                false,
+            )
+            .await?;
+
+        if let HttpExchangeOutcome::Unauthorized(detail) = outcome {
+            if has_oauth_refresh_config(&vaulted) {
+                vaulted = self.refresh_oauth_token(server, &vaulted).await?;
+                outcome = self
+                    .exchange_http_rpc_once(
+                        &client,
+                        &parsed_url,
+                        &vaulted,
+                        "initialize",
+                        init_params,
+                        None,
+                        MCP_PROTOCOL_VERSION,
+                        false,
+                    )
+                    .await?;
+            } else {
+                return Err(McpSupervisorError::Protocol(detail));
+            }
+        }
+
+        let (result_val, response_session_id) = match outcome {
+            HttpExchangeOutcome::Result { value, session_id } => (value, session_id),
+            HttpExchangeOutcome::Unauthorized(detail) => {
+                return Err(McpSupervisorError::Protocol(detail));
+            }
+            HttpExchangeOutcome::SessionExpired => {
+                return Err(McpSupervisorError::Protocol(
+                    "remote MCP HTTP 404 during initialize".into(),
+                ));
+            }
+        };
+
+        let server_version = result_val
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(sv) = server_version {
+            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&sv) {
+                return Err(McpSupervisorError::Protocol(format!(
+                    "unsupported MCP protocolVersion: {sv}"
+                )));
+            }
+        }
+        let negotiated = server_version.unwrap_or(MCP_PROTOCOL_VERSION).to_string();
+
+        {
+            let mut guard = slot.http_session.lock().await;
+            guard.session_id = response_session_id.clone();
+            guard.protocol_version = Some(negotiated.clone());
+            guard.initialized = true;
+        }
+
+        // Streamable HTTP MCP lifecycle requires sending `notifications/initialized` once initialize succeeds.
+        self.send_http_notification(
+            &client,
+            &parsed_url,
+            &vaulted,
+            "notifications/initialized",
+            json!({}),
+            response_session_id.as_deref(),
+            &negotiated,
+        )
+        .await;
+
+        tracing::info!(
+            server_id = %server.server_id,
+            protocol_version = %negotiated,
+            has_session_id = response_session_id.is_some(),
+            "initialized Streamable HTTP MCP session"
+        );
+        Ok(result_val)
+    }
+
+    async fn send_http_notification(
+        &self,
+        client: &reqwest::Client,
+        parsed_url: &reqwest::Url,
+        vaulted: &HashMap<String, String>,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        protocol_version: &str,
+    ) {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let mut req = client
+            .post(parsed_url.clone())
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", protocol_version)
+            .json(&body);
+        if let Some(sid) = session_id {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        req = apply_http_auth_headers(req, vaulted);
+        let _ = tokio::time::timeout(HTTP_NOTIFY_TIMEOUT, req.send()).await;
+    }
+
+    async fn send_http_rpc(
+        &self,
+        server: &HostedMcpServerRow,
+        method: &str,
+        params: Value,
+        ensure_initialized: bool,
+        allow_reinit: bool,
+    ) -> Result<Value, McpSupervisorError> {
+        if method == "initialize" {
+            return self.perform_http_initialize(server).await;
+        }
+        if ensure_initialized {
+            self.ensure_http_initialized(server).await?;
+        }
+
+        let raw_url = server
+            .remote_url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| McpSupervisorError::InvalidConfig("missing remote_url".into()))?;
+        let (parsed_url, pinned_addrs) = validate_and_resolve_remote_mcp_url(raw_url).await?;
+        let client = self.build_pinned_http_client(&parsed_url, &pinned_addrs)?;
+        let mut vaulted = self.load_vaulted_env_with_refresh(server).await?;
+        let slot = self.slot_for(&server.server_id).await;
+
+        let mut can_reinit = allow_reinit;
+        let mut can_refresh_oauth = true;
+
+        loop {
+            let (session_id, protocol_version) = {
+                let guard = slot.http_session.lock().await;
+                (
+                    guard.session_id.clone(),
+                    guard
+                        .protocol_version
+                        .clone()
+                        .unwrap_or_else(|| MCP_PROTOCOL_VERSION.to_string()),
+                )
+            };
+
+            let outcome = self
+                .exchange_http_rpc_once(
+                    &client,
+                    &parsed_url,
+                    &vaulted,
+                    method,
+                    params.clone(),
+                    session_id.as_deref(),
+                    &protocol_version,
+                    can_reinit && session_id.is_some(),
+                )
+                .await?;
+
+            match outcome {
+                HttpExchangeOutcome::Result {
+                    value,
+                    session_id: response_sid,
+                } => {
+                    if let Some(new_sid) = response_sid {
+                        slot.http_session.lock().await.session_id = Some(new_sid);
+                    }
+                    return Ok(value);
+                }
+                HttpExchangeOutcome::SessionExpired if can_reinit => {
+                    can_reinit = false;
+                    tracing::info!(
+                        server_id = %server.server_id,
+                        method = %method,
+                        "MCP HTTP session expired (404); re-initializing session"
+                    );
+                    {
+                        let mut guard = slot.http_session.lock().await;
+                        if guard.session_id == session_id {
+                            *guard = HttpSessionState::default();
+                        }
+                    }
+                    self.ensure_http_initialized(server).await?;
+                    continue;
+                }
+                HttpExchangeOutcome::SessionExpired => {
+                    return Err(McpSupervisorError::Protocol(format!(
+                        "remote MCP HTTP 404 (session expired) on {method}"
+                    )));
+                }
+                HttpExchangeOutcome::Unauthorized(detail)
+                    if can_refresh_oauth && has_oauth_refresh_config(&vaulted) =>
+                {
+                    can_refresh_oauth = false;
+                    vaulted = self.refresh_oauth_token(server, &vaulted).await?;
+                    {
+                        *slot.http_session.lock().await = HttpSessionState::default();
+                    }
+                    if ensure_initialized {
+                        self.ensure_http_initialized(server).await?;
+                    }
+                    continue;
+                }
+                HttpExchangeOutcome::Unauthorized(detail) => {
+                    return Err(McpSupervisorError::Protocol(detail));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_http_rpc_once(
+        &self,
+        client: &reqwest::Client,
+        parsed_url: &reqwest::Url,
+        vaulted: &HashMap<String, String>,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        protocol_version: &str,
+        treat_404_as_expired: bool,
+    ) -> Result<HttpExchangeOutcome, McpSupervisorError> {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({
             "jsonrpc": "2.0",
@@ -449,37 +953,15 @@ impl McpSupervisor {
             "method": method,
             "params": params,
         });
-        let vaulted = self.load_vaulted_env(server).await?;
-        let client = if let (Some(host), Some(&addr)) = (parsed_url.host_str(), pinned_addrs.first()) {
-            reqwest::Client::builder()
-                .timeout(self.call_timeout)
-                .redirect(reqwest::redirect::Policy::none())
-                .resolve(host, addr)
-                .build()
-                .map_err(|e| McpSupervisorError::Io(e.to_string()))?
-        } else {
-            self.http.clone()
-        };
         let mut req = client
-            .post(parsed_url)
+            .post(parsed_url.clone())
             .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", protocol_version)
             .json(&body);
-        if let Some(bearer) = vaulted.get("AUTHORIZATION").or_else(|| vaulted.get("BEARER_TOKEN")) {
-            let hdr = if bearer.to_ascii_lowercase().starts_with("bearer ") {
-                bearer.clone()
-            } else {
-                format!("Bearer {bearer}")
-            };
-            req = req.header("Authorization", hdr);
+        if let Some(sid) = session_id {
+            req = req.header("Mcp-Session-Id", sid);
         }
-        for (k, v) in &vaulted {
-            if let Some(hdr_name) = k.strip_prefix("HTTP_HEADER:") {
-                let clean = hdr_name.trim();
-                if !clean.is_empty() && !clean.eq_ignore_ascii_case("authorization") {
-                    req = req.header(clean, v.as_str());
-                }
-            }
-        }
+        req = apply_http_auth_headers(req, vaulted);
         let mut resp = req
             .send()
             .await
@@ -490,6 +972,40 @@ impl McpSupervisor {
                 "remote MCP redirect HTTP {status} blocked"
             )));
         }
+        let response_session_id = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if status.as_u16() == 404 && treat_404_as_expired {
+            return Ok(HttpExchangeOutcome::SessionExpired);
+        }
+
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            let www_auth = resp
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let err_body = read_bounded_http_error_snippet(&mut resp).await;
+            let mut detail = format!("remote MCP HTTP {status}");
+            if let Some(wa) = www_auth {
+                detail.push_str(&format!(" ({})", crate::server::redact_forensic_text(&wa)));
+            }
+            if !err_body.is_empty() {
+                detail.push_str(&format!(": {err_body}"));
+            }
+            if status.as_u16() == 401 {
+                return Ok(HttpExchangeOutcome::Unauthorized(detail));
+            }
+            return Err(McpSupervisorError::Protocol(detail));
+        }
+
         let is_sse = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -497,11 +1013,16 @@ impl McpSupervisor {
             .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
             .unwrap_or(false);
         if !status.is_success() {
-            return Err(McpSupervisorError::Protocol(format!(
-                "remote MCP HTTP {status}"
-            )));
+            let err_body = read_bounded_http_error_snippet(&mut resp).await;
+            let detail = if err_body.is_empty() {
+                format!("remote MCP HTTP {status}")
+            } else {
+                format!("remote MCP HTTP {status}: {err_body}")
+            };
+            return Err(McpSupervisorError::Protocol(detail));
         }
-        // P1-19: Incremental Streamable HTTP / SSE framing — parse multi-line `data:` events
+
+        // Incremental Streamable HTTP / SSE framing — parse multi-line `data:` events
         // as chunks arrive and return immediately when JSON-RPC response with matching `id == req_id` arrives
         // instead of hanging until EOF on persistent SSE streams!
         if is_sse {
@@ -513,7 +1034,7 @@ impl McpSupervisor {
                 .map_err(|e| McpSupervisorError::OutcomeUnknown(format!("http read failed: {e}")))?
             {
                 total_bytes = total_bytes.saturating_add(chunk.len());
-                if total_bytes > MAX_STDIO_LINE_BYTES {
+                if total_bytes > MAX_HTTP_RESPONSE_BYTES {
                     return Err(McpSupervisorError::LineLimitExceeded);
                 }
                 text_buf.push_str(&String::from_utf8_lossy(&chunk));
@@ -542,7 +1063,10 @@ impl McpSupervisor {
                             .map(|id| id == req_id)
                             .unwrap_or(false);
                         if id_matches && (v.get("result").is_some() || v.get("error").is_some()) {
-                            return extract_jsonrpc_result(v);
+                            return Ok(HttpExchangeOutcome::Result {
+                                value: extract_jsonrpc_result(v)?,
+                                session_id: response_session_id,
+                            });
                         }
                     }
                 }
@@ -564,7 +1088,10 @@ impl McpSupervisor {
                         .map(|id| id == req_id)
                         .unwrap_or(false);
                     if id_matches && (v.get("result").is_some() || v.get("error").is_some()) {
-                        return extract_jsonrpc_result(v);
+                        return Ok(HttpExchangeOutcome::Result {
+                            value: extract_jsonrpc_result(v)?,
+                            session_id: response_session_id,
+                        });
                     }
                 }
             }
@@ -579,17 +1106,23 @@ impl McpSupervisor {
             .await
             .map_err(|e| McpSupervisorError::OutcomeUnknown(format!("http read failed: {e}")))?
         {
-            if bytes.len().saturating_add(chunk.len()) > MAX_STDIO_LINE_BYTES {
+            if bytes.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
                 return Err(McpSupervisorError::LineLimitExceeded);
             }
             bytes.extend_from_slice(&chunk);
         }
         let parsed: Value = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
-            McpSupervisorError::Protocol(
-                "invalid JSON-RPC response from remote MCP server".to_string(),
-            )
+            let snippet = crate::server::redact_forensic_text(
+                &String::from_utf8_lossy(&bytes[..bytes.len().min(300)]),
+            );
+            McpSupervisorError::Protocol(format!(
+                "invalid JSON-RPC response from remote MCP server: {snippet}"
+            ))
         })?;
-        extract_jsonrpc_result(parsed)
+        Ok(HttpExchangeOutcome::Result {
+            value: extract_jsonrpc_result(parsed)?,
+            session_id: response_session_id,
+        })
     }
 
     async fn send_stdio_rpc(
@@ -681,6 +1214,72 @@ impl McpSupervisor {
             }
         }
     }
+}
+
+fn has_oauth_refresh_config(vaulted: &HashMap<String, String>) -> bool {
+    vaulted
+        .get("OAUTH_REFRESH_TOKEN")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        && vaulted
+            .get("OAUTH_TOKEN_ENDPOINT")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        && vaulted
+            .get("OAUTH_CLIENT_ID")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+}
+
+fn apply_http_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    vaulted: &HashMap<String, String>,
+) -> reqwest::RequestBuilder {
+    if let Some(bearer) = vaulted
+        .get("AUTHORIZATION")
+        .or_else(|| vaulted.get("BEARER_TOKEN"))
+    {
+        let hdr = if bearer.to_ascii_lowercase().starts_with("bearer ") {
+            bearer.clone()
+        } else {
+            format!("Bearer {bearer}")
+        };
+        req = req.header("Authorization", hdr);
+    }
+    for (k, v) in vaulted {
+        if let Some(hdr_name) = k.strip_prefix("HTTP_HEADER:") {
+            let clean = hdr_name.trim();
+            if !clean.is_empty()
+                && !clean.eq_ignore_ascii_case("authorization")
+                && !clean.eq_ignore_ascii_case("origin")
+            {
+                req = req.header(clean, v.as_str());
+            }
+        }
+    }
+    req
+}
+
+async fn read_bounded_http_error_snippet(resp: &mut reqwest::Response) -> String {
+    let mut bytes = Vec::new();
+    while bytes.len() < HTTP_ERROR_BODY_MAX_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (HTTP_ERROR_BODY_MAX_BYTES - bytes.len()).min(chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let raw = String::from_utf8_lossy(&bytes).trim().to_string();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let redacted = crate::server::redact_forensic_text(&raw);
+    redacted.chars().take(500).collect()
 }
 
 async fn validate_and_resolve_remote_mcp_url(
@@ -948,7 +1547,6 @@ fn parse_call_response(val: Value) -> McpCallResponse {
 mod tests {
     use super::*;
     use crate::crypto::now_unix_millis;
-    use crate::db::VaultGrantRow;
 
     fn make_python_mcp_server(server_id: &str, script: &str, env_grant_id: Option<String>) -> HostedMcpServerRow {
         let now = now_unix_millis();
@@ -1179,6 +1777,293 @@ for line in sys.stdin:
             );
         }
 
+        sup.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn streamable_http_handshake_pagination_404_reinit_error_body_and_oauth_refresh() {
+        use axum::{
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            response::{IntoResponse, Response},
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct MockMcpState {
+            session_seq: AtomicUsize,
+            active_session: Mutex<Option<String>>,
+            initialized_notifs: AtomicUsize,
+            force_expire_next_call: AtomicBool,
+            force_400_detail: AtomicBool,
+            expected_bearer: Mutex<String>,
+            refresh_calls: AtomicUsize,
+        }
+
+        async fn mcp_handler(
+            State(st): State<Arc<MockMcpState>>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Response {
+            let expected_tok = st.expected_bearer.lock().await.clone();
+            let got_auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if got_auth != format!("Bearer {expected_tok}") {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [("www-authenticate", "Bearer error=\"invalid_token\"")],
+                    Json(json!({ "error": "token_expired" })),
+                )
+                    .into_response();
+            }
+
+            if st.force_400_detail.swap(false, Ordering::SeqCst) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "bad_mcp_request", "detail": "missing_or_invalid_header_xyz" })),
+                )
+                    .into_response();
+            }
+
+            let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = body.get("id").cloned();
+            let proto = headers
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let sid = headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+
+            if method == "initialize" {
+                let n = st.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let new_sid = format!("sess-{n}");
+                *st.active_session.lock().await = Some(new_sid.clone());
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-t3code", "version": "1.0.0" }
+                        }
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert("mcp-session-id", new_sid.parse().unwrap());
+                return resp;
+            }
+
+            // Require negotiated protocol version & active session ID on all post-initialize calls!
+            if proto != "2025-06-18" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("unexpected MCP-Protocol-Version '{proto}'") })),
+                )
+                    .into_response();
+            }
+            let active = st.active_session.lock().await.clone();
+            if active.as_deref() != Some(sid) {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "session_not_found" })),
+                )
+                    .into_response();
+            }
+
+            if method == "notifications/initialized" {
+                st.initialized_notifs.fetch_add(1, Ordering::SeqCst);
+                return StatusCode::ACCEPTED.into_response();
+            }
+
+            if method == "tools/list" {
+                let cursor = body
+                    .pointer("/params/cursor")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let result = match cursor {
+                    "" => json!({
+                        "tools": [{ "name": "t3_thread_read", "description": "Read thread", "inputSchema": {"type":"object"} }],
+                        "nextCursor": "p2"
+                    }),
+                    "p2" => json!({
+                        "tools": [{ "name": "t3_thread_send", "description": "Send message", "inputSchema": {"type":"object"} }],
+                        "nextCursor": "p3"
+                    }),
+                    "p3" => json!({
+                        "tools": [{ "name": "t3_project_list", "description": "List projects", "inputSchema": {"type":"object"} }]
+                    }),
+                    _ => json!({ "tools": [] }),
+                };
+                return (
+                    StatusCode::OK,
+                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                )
+                    .into_response();
+            }
+
+            if method == "tools/call" {
+                if st.force_expire_next_call.swap(false, Ordering::SeqCst) {
+                    *st.active_session.lock().await = None;
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": "session_expired" })),
+                    )
+                        .into_response();
+                }
+                let tool = body.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("called:{tool}:session:{sid}") }],
+                            "isError": false
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("unknown method {method}") })),
+            )
+                .into_response()
+        }
+
+        async fn oauth_token_handler(
+            State(st): State<Arc<MockMcpState>>,
+            body: String,
+        ) -> Response {
+            st.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            if !body.contains("grant_type=refresh_token")
+                || !body.contains("refresh_token=ref_tok_1")
+                || !body.contains("client_id=cid_t3")
+            {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
+            }
+            *st.expected_bearer.lock().await = "fresh_access_tok_2".to_string();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "access_token": "fresh_access_tok_2",
+                    "refresh_token": "ref_tok_2",
+                    "expires_in": 3600
+                })),
+            )
+                .into_response()
+        }
+
+        let state = Arc::new(MockMcpState {
+            session_seq: AtomicUsize::new(0),
+            active_session: Mutex::new(None),
+            initialized_notifs: AtomicUsize::new(0),
+            force_expire_next_call: AtomicBool::new(false),
+            force_400_detail: AtomicBool::new(false),
+            expected_bearer: Mutex::new("initial_tok_1".to_string()),
+            refresh_calls: AtomicUsize::new(0),
+        });
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .route("/oauth/token", post(oauth_token_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = DaemonDb::open_in_memory().unwrap();
+        let vault = Arc::new(DaemonVault::new_unlocked("node_test".into(), [11u8; 32]));
+        let now = now_unix_millis();
+        let env_json = serde_json::to_vec(&json!({
+            "AUTHORIZATION": "initial_tok_1",
+            "OAUTH_REFRESH_TOKEN": "ref_tok_1",
+            "OAUTH_CLIENT_ID": "cid_t3",
+            "OAUTH_TOKEN_ENDPOINT": format!("http://127.0.0.1:{}/oauth/token", addr.port()),
+            "OAUTH_RESOURCE": format!("http://127.0.0.1:{}/mcp", addr.port()),
+        }))
+        .unwrap();
+        let sealed = vault.seal_grant("mcp_env_t3", "mcp_server", &env_json).unwrap();
+        db.upsert_vault_grant(VaultGrantRow {
+            grant_id: "mcp_env_t3".into(),
+            scope: "mcp_server".into(),
+            label: "MCP env: t3code".into(),
+            provider_or_server: "t3code".into(),
+            nonce_hex: sealed.nonce_hex,
+            ciphertext_b64: sealed.ciphertext_b64,
+            expires_at: None,
+            created_at: now,
+            revoked: false,
+        })
+        .await
+        .unwrap();
+        db.upsert_mcp_server(HostedMcpServerRow {
+            server_id: "t3code".into(),
+            label: "t3code".into(),
+            transport: "http".into(),
+            command: String::new(),
+            args_json: "[]".into(),
+            cwd: ".".into(),
+            env_grant_id: Some("mcp_env_t3".into()),
+            remote_url: Some(format!("http://127.0.0.1:{}/mcp", addr.port())),
+            enabled: true,
+            consecutive_failures: 0,
+            circuit_open: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let sup = McpSupervisor::with_timeout(db.clone(), vault.clone(), Duration::from_secs(10));
+
+        // 1. Handshake (2025-11-25 -> 2025-06-18 + Mcp-Session-Id + notifications/initialized) + 3-page nextCursor pagination.
+        let tools = sup.list_tools("t3code").await.expect("list_tools");
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].name, "t3_thread_read");
+        assert_eq!(tools[1].name, "t3_thread_send");
+        assert_eq!(tools[2].name, "t3_project_list");
+        assert_eq!(state.initialized_notifs.load(Ordering::SeqCst), 1);
+
+        // 2. Expired session (404) automatically re-initializes and succeeds on retry.
+        state.force_expire_next_call.store(true, Ordering::SeqCst);
+        let call_res = sup
+            .call_tool("t3code", "t3_thread_read", json!({}), None)
+            .await
+            .expect("call_tool after 404 reinit");
+        assert_eq!(call_res.text, "called:t3_thread_read:session:sess-2");
+        assert_eq!(state.initialized_notifs.load(Ordering::SeqCst), 2);
+
+        // 3. HTTP error body is preserved in error diagnostics (never dropped).
+        state.force_400_detail.store(true, Ordering::SeqCst);
+        let err = sup.call_tool("t3code", "t3_thread_read", json!({}), None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("missing_or_invalid_header_xyz"),
+            "expected HTTP error body in error string, got: {err}"
+        );
+
+        // 4. OAuth 401 triggers refresh_token grant, updates encrypted vault, and succeeds on retry!
+        *state.expected_bearer.lock().await = "different_so_initial_401s".to_string();
+        let refreshed_tools = sup.list_tools("t3code").await.expect("list_tools after OAuth refresh");
+        assert_eq!(refreshed_tools.len(), 3);
+        assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
+        let grant = db.get_vault_grant("mcp_env_t3".into()).await.unwrap().unwrap();
+        let plain = vault.open_grant(&grant.grant_id, &grant.scope, &grant.sealed()).unwrap();
+        let saved_env: HashMap<String, String> = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(saved_env.get("AUTHORIZATION").map(String::as_str), Some("fresh_access_tok_2"));
+        assert_eq!(saved_env.get("OAUTH_REFRESH_TOKEN").map(String::as_str), Some("ref_tok_2"));
+
+        server_task.abort();
         sup.shutdown_all().await;
     }
 }

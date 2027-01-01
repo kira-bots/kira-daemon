@@ -2302,35 +2302,67 @@ impl TurnRunner {
 
         // 2b. List hosted MCP servers & tools running 24/7 inside `kira-daemon`.
         if tool_name == "daemon_mcp_list" {
+            let filter_id = args
+                .get("server_id")
+                .or_else(|| args.get("serverId"))
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let servers = self.db.list_mcp_servers().await.unwrap_or_default();
             let mut out = Vec::new();
             for s in servers {
+                if let Some(want) = filter_id {
+                    if s.server_id != want && !s.label.eq_ignore_ascii_case(want) {
+                        continue;
+                    }
+                }
+                let mut err_msg: Option<String> = None;
                 let tools = if s.enabled && !s.circuit_open {
-                    self.mcp
-                        .list_tools(&s.server_id)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|t| {
-                            json!({
-                                "name": t.name,
-                                "qualifiedName": format!("mcp__{}__{}", s.server_id, t.name),
-                                "description": t.description,
+                    match self.mcp.list_tools(&s.server_id).await {
+                        Ok(listed) => listed
+                            .into_iter()
+                            .map(|t| {
+                                json!({
+                                    "name": t.name,
+                                    "qualifiedName": format!("mcp__{}__{}", s.server_id, t.name),
+                                    "description": t.description,
+                                })
                             })
-                        })
-                        .collect::<Vec<_>>()
+                            .collect::<Vec<_>>(),
+                        Err(e) => {
+                            err_msg = Some(crate::server::redact_forensic_text(&e.to_string()));
+                            Vec::new()
+                        }
+                    }
                 } else {
+                    if s.circuit_open {
+                        err_msg = Some("circuit breaker is open; call daemon_mcp_reset_circuit to recover".to_string());
+                    }
                     Vec::new()
                 };
-                out.push(json!({
-                    "serverId": s.server_id,
-                    "label": s.label,
-                    "transport": s.transport,
-                    "remoteUrl": s.remote_url,
-                    "enabled": s.enabled,
-                    "circuitOpen": s.circuit_open,
+                let latest = self
+                    .db
+                    .get_mcp_server(s.server_id.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(s);
+                let mut entry = json!({
+                    "serverId": latest.server_id,
+                    "label": latest.label,
+                    "transport": latest.transport,
+                    "remoteUrl": latest.remote_url,
+                    "enabled": latest.enabled,
+                    "circuitOpen": latest.circuit_open,
+                    "consecutiveFailures": latest.consecutive_failures,
+                    "toolCount": tools.len(),
                     "tools": tools,
-                }));
+                });
+                if let Some(e) = err_msg {
+                    entry["error"] = json!(e);
+                }
+                out.push(entry);
             }
             return ExecutedToolOutput::ok(
                 json!({
@@ -4255,6 +4287,26 @@ impl TurnRunner {
                 }
                 Some(ExecutedToolOutput::ok(
                     json!({ "status": "ok", "ok": true, "servers": out, "count": out.len(), "executionHost": "daemon_in_process" }).to_string(),
+                ))
+            }
+            "daemon_mcp_reset_circuit" => {
+                let server_id = args
+                    .get("server_id")
+                    .or_else(|| args.get("serverId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if server_id.is_empty() {
+                    return Some(ExecutedToolOutput::err(
+                        json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "server_id is required" }).to_string(),
+                    ));
+                }
+                self.mcp.stop_server(&server_id).await;
+                let reset = self.db.reset_mcp_circuit(server_id.clone()).await.unwrap_or(false);
+                Some(ExecutedToolOutput::ok(
+                    json!({ "status": "ok", "ok": true, "serverId": server_id, "reset": reset, "executionHost": "daemon_in_process" }).to_string(),
                 ))
             }
             _ => None,
