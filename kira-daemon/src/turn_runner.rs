@@ -8769,7 +8769,7 @@ mod opencode_header_tests {
         let mut autonomy = crate::autonomy::load_autonomy_config(&db).await;
         autonomy.full_autonomy = true;
         autonomy.exec_policy = "full".to_string();
-        let _ = crate::autonomy::save_autonomy_config(&db, &autonomy).await;
+        let _ = crate::autonomy::save_autonomy_config(&db, autonomy).await;
 
         let now = now_unix_millis();
         db.upsert_mcp_server(crate::db::HostedMcpServerRow {
