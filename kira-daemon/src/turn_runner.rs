@@ -4408,6 +4408,265 @@ impl TurnRunner {
                     json!({ "status": "ok", "ok": true, "serverId": server_id, "deleted": deleted, "executionHost": "daemon_in_process" }).to_string(),
                 ))
             }
+            "daemon_mcp_call" => {
+                let raw_server = args
+                    .get("server_id")
+                    .or_else(|| args.get("serverId"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let Some(raw_server) = raw_server else {
+                    return Some(ExecutedToolOutput::err(
+                        json!({
+                            "status": "error",
+                            "ok": false,
+                            "isError": true,
+                            "error": "invalid_request",
+                            "message": "server_id is required",
+                            "executionHost": "daemon_in_process",
+                        })
+                        .to_string(),
+                    ));
+                };
+                let remote_tool = args
+                    .get("tool_name")
+                    .or_else(|| args.get("toolName"))
+                    .or_else(|| args.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let Some(remote_tool) = remote_tool else {
+                    return Some(ExecutedToolOutput::err(
+                        json!({
+                            "status": "error",
+                            "ok": false,
+                            "isError": true,
+                            "error": "invalid_request",
+                            "message": "tool_name is required",
+                            "executionHost": "daemon_in_process",
+                        })
+                        .to_string(),
+                    ));
+                };
+                let call_args = match args.get("arguments").or_else(|| args.get("args")) {
+                    None | Some(Value::Null) => json!({}),
+                    Some(Value::Object(m)) => Value::Object(m.clone()),
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            json!({})
+                        } else {
+                            match serde_json::from_str::<Value>(trimmed) {
+                                Ok(Value::Object(m)) => Value::Object(m),
+                                _ => {
+                                    return Some(ExecutedToolOutput::err(
+                                        json!({
+                                            "status": "error",
+                                            "ok": false,
+                                            "isError": true,
+                                            "error": "invalid_request",
+                                            "message": "arguments must be a JSON object or JSON-encoded object string",
+                                            "executionHost": "daemon_in_process",
+                                        })
+                                        .to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        return Some(ExecutedToolOutput::err(
+                            json!({
+                                "status": "error",
+                                "ok": false,
+                                "isError": true,
+                                "error": "invalid_request",
+                                "message": "arguments must be a JSON object or JSON-encoded object string",
+                                "executionHost": "daemon_in_process",
+                            })
+                            .to_string(),
+                        ));
+                    }
+                };
+                let expected_digest = args
+                    .get("expected_tool_digest")
+                    .or_else(|| args.get("expectedToolDigest"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+
+                // Resolve exact server_id first, then fall back to case-insensitive label match (e.g. "t3code").
+                let resolved_server_id = match self.db.get_mcp_server(raw_server.clone()).await {
+                    Ok(Some(row)) => row.server_id,
+                    _ => {
+                        let all = self.db.list_mcp_servers().await.unwrap_or_default();
+                        match all.into_iter().find(|s| s.label.eq_ignore_ascii_case(&raw_server)) {
+                            Some(row) => row.server_id,
+                            None => {
+                                return Some(ExecutedToolOutput::err(
+                                    json!({
+                                        "status": "error",
+                                        "ok": false,
+                                        "isError": true,
+                                        "serverId": raw_server,
+                                        "toolName": remote_tool,
+                                        "error": "server_not_found",
+                                        "message": format!("Hosted MCP server '{raw_server}' was not found on this daemon"),
+                                        "executionHost": "daemon_in_process",
+                                    })
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                };
+
+                let (decision, approval_source) = self
+                    .resolve_action_policy(req, live, "exec", "mcp.call", is_tainted)
+                    .await;
+                if decision == "deny" {
+                    return Some(ExecutedToolOutput::err(
+                        json!({
+                            "status": "error",
+                            "ok": false,
+                            "isError": true,
+                            "serverId": resolved_server_id,
+                            "toolName": remote_tool,
+                            "error": "mcp_call_policy_readonly",
+                            "message": "Hosted MCP tool calls are disabled in readonly mode.",
+                            "executionHost": "daemon_in_process",
+                        })
+                        .to_string(),
+                    ));
+                }
+                if decision == "ask" {
+                    let target_summary = format!("mcp.call ({resolved_server_id}/{remote_tool})");
+                    let prompt = format!(
+                        "Approve calling hosted MCP tool `{remote_tool}` on `{resolved_server_id}`?"
+                    );
+                    let payload = json!({
+                        "turnId": req.turn_id,
+                        "chatId": req.chat_id,
+                        "spaceId": req.space_id,
+                        "server_id": resolved_server_id,
+                        "tool_name": remote_tool,
+                        "arguments": call_args,
+                    });
+                    return Some(
+                        self.request_hitl_approval(
+                            req,
+                            call_id,
+                            live,
+                            "mcp",
+                            "mcp.call",
+                            "daemon_mcp_call",
+                            target_summary,
+                            prompt,
+                            payload,
+                            args,
+                        )
+                        .await,
+                    );
+                }
+
+                let started_ms = now_unix_millis();
+                self.mark_turn_tainted(live, "daemon_mcp_call").await;
+                let target_summary = format!("mcp.call ({resolved_server_id}/{remote_tool})");
+                match self
+                    .mcp
+                    .call_tool(
+                        &resolved_server_id,
+                        &remote_tool,
+                        call_args,
+                        expected_digest.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        let duration_ms = (now_unix_millis() - started_ms).max(0);
+                        let redacted_text = crate::server::redact_forensic_text(&resp.text);
+                        let redacted_structured = redact_json_strings(&resp.structured);
+                        self.record_auto_effect_completed(
+                            req,
+                            "mcp.call",
+                            &target_summary,
+                            !resp.is_error,
+                            duration_ms,
+                            approval_source,
+                            if resp.is_error {
+                                Some(redacted_text.chars().take(240).collect())
+                            } else {
+                                None
+                            },
+                        )
+                        .await;
+                        Some(ExecutedToolOutput {
+                            result_json: json!({
+                                "status": if resp.is_error { "error" } else { "ok" },
+                                "ok": !resp.is_error,
+                                "isError": resp.is_error,
+                                "serverId": resolved_server_id,
+                                "toolName": remote_tool,
+                                "text": redacted_text,
+                                "structured": redacted_structured,
+                                "executionHost": "daemon_in_process",
+                            })
+                            .to_string(),
+                            is_err: resp.is_error,
+                            partial_failure: false,
+                            tainted: true,
+                            approval_timed_out: false,
+                            browser_meta: None,
+                        })
+                    }
+                    Err(err) => {
+                        let duration_ms = (now_unix_millis() - started_ms).max(0);
+                        let is_circuit_open = matches!(err, crate::mcp_supervisor::McpSupervisorError::CircuitOpen(_));
+                        let base_err = crate::server::redact_forensic_text(&err.to_string());
+                        let full_msg = if is_circuit_open {
+                            format!(
+                                "{base_err}. Call daemon_mcp_reset_circuit(server_id=\"{resolved_server_id}\") to reset the circuit breaker and retry."
+                            )
+                        } else {
+                            base_err.clone()
+                        };
+                        self.record_auto_effect_completed(
+                            req,
+                            "mcp.call",
+                            &target_summary,
+                            false,
+                            duration_ms,
+                            approval_source,
+                            Some(full_msg.chars().take(240).collect()),
+                        )
+                        .await;
+                        Some(ExecutedToolOutput {
+                            result_json: json!({
+                                "status": "error",
+                                "ok": false,
+                                "isError": true,
+                                "serverId": resolved_server_id,
+                                "toolName": remote_tool,
+                                "error": if is_circuit_open { "circuit_open" } else { "mcp_call_failed" },
+                                "message": full_msg,
+                                "text": "",
+                                "structured": {},
+                                "executionHost": "daemon_in_process",
+                            })
+                            .to_string(),
+                            is_err: true,
+                            partial_failure: false,
+                            tainted: true,
+                            approval_timed_out: false,
+                            browser_meta: None,
+                        })
+                    }
+                }
+            }
             "daemon_mcp_status" => {
                 let filter_id = args
                     .get("server_id")
@@ -4421,7 +4680,7 @@ impl TurnRunner {
                 let mut out = Vec::new();
                 for s in rows {
                     if let Some(want) = filter_id {
-                        if s.server_id != want {
+                        if s.server_id != want && !s.label.eq_ignore_ascii_case(want) {
                             continue;
                         }
                     }
@@ -4454,7 +4713,7 @@ impl TurnRunner {
                 ))
             }
             "daemon_mcp_reset_circuit" => {
-                let server_id = args
+                let raw_server = args
                     .get("server_id")
                     .or_else(|| args.get("serverId"))
                     .or_else(|| args.get("id"))
@@ -4462,11 +4721,23 @@ impl TurnRunner {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                if server_id.is_empty() {
+                if raw_server.is_empty() {
                     return Some(ExecutedToolOutput::err(
                         json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "server_id is required" }).to_string(),
                     ));
                 }
+                let server_id = match self.db.get_mcp_server(raw_server.clone()).await {
+                    Ok(Some(row)) => row.server_id,
+                    _ => self
+                        .db
+                        .list_mcp_servers()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|s| s.label.eq_ignore_ascii_case(&raw_server))
+                        .map(|r| r.server_id)
+                        .unwrap_or(raw_server),
+                };
                 self.mcp.stop_server(&server_id).await;
                 let reset = self.db.reset_mcp_circuit(server_id.clone()).await.unwrap_or(false);
                 Some(ExecutedToolOutput::ok(
@@ -5524,6 +5795,7 @@ fn is_mutating_batch_tool(tool_name: &str) -> bool {
     !matches!(
         tool_name,
         "daemon_host_status"
+            | "kira_tools_search"
             | "daemon_fs_list"
             | "daemon_fs_read"
             | "daemon_fs_search"
@@ -5850,6 +6122,33 @@ fn default_kira_tools_search_spec() -> TurnToolSpec {
     }
 }
 
+fn redact_json_strings(val: &Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(crate::server::redact_forensic_text(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_json_strings).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_json_strings(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn default_daemon_mcp_reset_circuit_spec() -> TurnToolSpec {
+    TurnToolSpec {
+        name: "daemon_mcp_reset_circuit".to_string(),
+        description: "Reset the tripped circuit breaker and cached HTTP session for a hosted MCP server on the daemon.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "server_id": { "type": "string", "description": "Hosted MCP server_id or label whose circuit breaker should be reset" }
+            },
+            "required": ["server_id"]
+        }),
+    }
+}
+
 fn default_kira_tool_call_spec() -> TurnToolSpec {
     TurnToolSpec {
         name: "kira_tool_call".to_string(),
@@ -5935,6 +6234,40 @@ pub(crate) fn optimize_turn_request_for_cache_and_tokens(req: &mut TurnStartRequ
         }
         req.tools = core;
         req.extended_tools = ext;
+    }
+
+    // 2b. Legacy-client compatibility: if a paired daemon turn includes `daemon_mcp_list` or
+    // `daemon_mcp_status` but lacks `daemon_mcp_reset_circuit`, inject it into `extended_tools`
+    // (never mutating `req.tools` / prompt cache!) and ensure `daemon_mcp_status` advertises `probe`.
+    let has_daemon_mcp_tools = req
+        .tools
+        .iter()
+        .chain(req.extended_tools.iter())
+        .any(|t| t.name == "daemon_mcp_list" || t.name == "daemon_mcp_status");
+    let has_reset_circuit = req
+        .tools
+        .iter()
+        .chain(req.extended_tools.iter())
+        .any(|t| t.name == "daemon_mcp_reset_circuit");
+    if has_daemon_mcp_tools && !has_reset_circuit {
+        req.extended_tools.push(default_daemon_mcp_reset_circuit_spec());
+    }
+    for spec in req.extended_tools.iter_mut() {
+        if spec.name == "daemon_mcp_status" {
+            if let Some(props) = spec
+                .input_schema
+                .as_object_mut()
+                .and_then(|o| o.get_mut("properties"))
+                .and_then(Value::as_object_mut)
+            {
+                props.entry("probe".to_string()).or_insert_with(|| {
+                    json!({
+                        "type": "boolean",
+                        "description": "Perform a live tools/list probe and return toolCount or probeError"
+                    })
+                });
+            }
+        }
     }
 
     req.tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -8360,5 +8693,236 @@ mod opencode_header_tests {
         let clipped = clip_tool_result_with_marker(&format!("START_{}_EXIT_CODE=1", "a".repeat(12_000)), 8_000);
         assert!(clipped.starts_with("START_"));
         assert!(clipped.ends_with("_EXIT_CODE=1"));
+    }
+
+    #[tokio::test]
+    async fn daemon_mcp_call_executes_in_daemon_with_label_resolution_json_string_args_redaction_and_circuit_recovery() {
+        use axum::{
+            http::StatusCode,
+            response::{IntoResponse, Response},
+            routing::post,
+            Json, Router,
+        };
+
+        async fn mock_mcp(Json(body): Json<Value>) -> Response {
+            let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = body.get("id").cloned();
+            if method == "initialize" {
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-t3code", "version": "1.0.0" }
+                        }
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut().insert("mcp-session-id", "sess-mcp-call".parse().unwrap());
+                return resp;
+            }
+            if method == "notifications/initialized" {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            if method == "tools/call" {
+                let tool = body.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+                let thread = body.pointer("/params/arguments/thread_id").and_then(Value::as_str).unwrap_or("");
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("ok:{tool}:{thread}:Bearer secret_token_1234567890") }],
+                            "structuredContent": { "thread": thread, "leaked": "sk-proj-secret12345678901234567890" },
+                            "isError": false
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } }))).into_response()
+        }
+
+        let app = Router::new().route("/mcp", post(mock_mcp));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = DaemonDb::open_in_memory().unwrap();
+        let vault = Arc::new(DaemonVault::new_unlocked("node_mcp_call".into(), [13u8; 32]));
+        let mcp = Arc::new(crate::mcp_supervisor::McpSupervisor::new(db.clone(), vault.clone()));
+        let sched = Arc::new(RoutineScheduler::new(
+            db.clone(),
+            vault.clone(),
+            mcp.clone(),
+            "http://127.0.0.1:11434".into(),
+        ));
+        let runner = TurnRunner::new(db.clone(), vault, mcp, sched, Arc::new(crate::browser_hook::NoopBrowserHandler));
+
+        // Enable full autonomy so daemon_mcp_call executes directly without HITL pause.
+        let mut autonomy = crate::autonomy::load_autonomy_config(&db).await;
+        autonomy.full_autonomy = true;
+        autonomy.exec_policy = "full".to_string();
+        let _ = crate::autonomy::save_autonomy_config(&db, &autonomy).await;
+
+        let now = now_unix_millis();
+        db.upsert_mcp_server(crate::db::HostedMcpServerRow {
+            server_id: "01MA5B1JD51SN8P3DB6RNQ1WDG".into(),
+            label: "t3code".into(),
+            transport: "http".into(),
+            command: String::new(),
+            args_json: "[]".into(),
+            cwd: ".".into(),
+            env_grant_id: None,
+            remote_url: Some(format!("http://127.0.0.1:{}/mcp", addr.port())),
+            enabled: true,
+            consecutive_failures: 5,
+            circuit_open: true,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        // Legacy client request missing daemon_mcp_reset_circuit and daemon_mcp_status.probe:
+        // optimizer must inject daemon_mcp_reset_circuit into extended_tools without mutating req.tools!
+        let mut req = TurnStartRequest {
+            turn_id: "turn_mcp_call_1".into(),
+            space_id: "sp1".into(),
+            chat_id: "ch1".into(),
+            trigger_msg_id: None,
+            assistant_msg_id: "m1".into(),
+            chat_title: None,
+            dialect: "gemini".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            model_id: "gemini-4-helium".into(),
+            provider_label: None,
+            provider_key: "local_none".into(),
+            system_prompt: String::new(),
+            messages: vec![TurnInputMessage { role: "user".into(), text: "test daemon_mcp_call".into() }],
+            tools: vec![
+                TurnToolSpec { name: "daemon_mcp_list".into(), description: "List MCP".into(), input_schema: json!({"type":"object","properties":{}}) },
+                TurnToolSpec { name: "daemon_mcp_call".into(), description: "Call MCP".into(), input_schema: json!({"type":"object","properties":{}}) },
+                TurnToolSpec { name: "kira_tools_search".into(), description: "Search".into(), input_schema: json!({"type":"object","properties":{}}) },
+                TurnToolSpec { name: "kira_tool_call".into(), description: "Call".into(), input_schema: json!({"type":"object","properties":{}}) },
+            ],
+            extended_tools: vec![
+                TurnToolSpec { name: "daemon_mcp_status".into(), description: "Status".into(), input_schema: json!({"type":"object","properties":{"server_id":{"type":"string"}}}) },
+            ],
+            max_steps: 4,
+            thinking_effort: None,
+            ephemeral: false,
+            notify_policy: "every_turn".into(),
+            notify_threshold_secs: 15,
+            phone_connected: false, // Phone is OFFLINE — proves zero phone_tool_request fallback!
+            browser_autonomy: "ask".into(),
+            approval_policy: Some(json!({ "exec": "full" })),
+            client_created_at_ms: None,
+            headless: false,
+            initial_tainted: false,
+            spawn_depth: 0,
+            max_thread_spawn_depth: 2,
+            allowed_tools: vec![],
+            routine_id: None,
+        };
+        optimize_turn_request_for_cache_and_tokens(&mut req);
+        assert_eq!(req.tools.len(), 4, "req.tools must stay untouched for prompt cache stability");
+        assert!(req.extended_tools.iter().any(|t| t.name == "daemon_mcp_reset_circuit"));
+        let status_spec = req.extended_tools.iter().find(|t| t.name == "daemon_mcp_status").unwrap();
+        assert!(status_spec.input_schema.pointer("/properties/probe").is_some());
+
+        let (seq_tx, _) = watch::channel(0u64);
+        let live = Arc::new(Mutex::new(LiveTurnState {
+            chat_id: "ch1".into(),
+            space_id: "sp1".into(),
+            status: "running".into(),
+            model_id: "gemini-4-helium".into(),
+            current_tool: None,
+            pending_approval_id: None,
+            pending_approval_rxs: HashMap::new(),
+            approval_waiters: HashMap::new(),
+            reply_text: String::new(),
+            thinking_text: String::new(),
+            error_text: None,
+            paused_reason: None,
+            can_continue: false,
+            usage: TurnUsageDto::default(),
+            steps: 1,
+            started_at: now_unix_millis(),
+            finished_at: None,
+            last_phone_poll_at: 0,
+            active_pollers: Arc::new(AtomicUsize::new(0)),
+            tainted: false,
+            taint_sources: vec![],
+            session_allowed_kinds: HashSet::new(),
+            session_full_autonomy: false,
+            bridge_timed_out: false,
+            next_delta_seq: 0,
+            deltas: vec![],
+            tool_events: vec![],
+            pending_bridge: HashMap::new(),
+            seq_tx,
+            handle: None,
+        }));
+
+        // 1. With circuit open, daemon_mcp_call returns clear circuit_open guidance (not phone_offline!).
+        let open_out = runner
+            .execute_tool(
+                &req,
+                "c_mcp_1",
+                "daemon_mcp_call",
+                &json!({ "server_id": "t3code", "tool_name": "t3_thread_read", "arguments": "{\"thread_id\":\"th-42\"}" }),
+                &live,
+            )
+            .await;
+        assert!(open_out.is_err);
+        let open_v: Value = serde_json::from_str(&open_out.result_json).unwrap();
+        assert_eq!(open_v["error"], json!("circuit_open"));
+        assert_eq!(open_v["executionHost"], json!("daemon_in_process"));
+        assert!(open_v["message"].as_str().unwrap().contains("daemon_mcp_reset_circuit"));
+
+        // 2. Reset circuit via kira_tool_call using label "t3code".
+        let reset_out = runner
+            .execute_tool(
+                &req,
+                "c_mcp_reset",
+                "kira_tool_call",
+                &json!({ "tool_name": "daemon_mcp_reset_circuit", "arguments": { "server_id": "t3code" } }),
+                &live,
+            )
+            .await;
+        assert!(!reset_out.is_err, "reset failed: {}", reset_out.result_json);
+
+        // 3. Call daemon_mcp_call with label "t3code" + JSON-stringified arguments while phone_connected=false!
+        let ok_out = runner
+            .execute_tool(
+                &req,
+                "c_mcp_2",
+                "daemon_mcp_call",
+                &json!({ "server_id": "t3code", "tool_name": "t3_thread_read", "arguments": "{\"thread_id\":\"th-42\"}" }),
+                &live,
+            )
+            .await;
+        assert!(!ok_out.is_err, "daemon_mcp_call failed: {}", ok_out.result_json);
+        assert!(ok_out.tainted, "MCP tool call must taint turn");
+        let ok_v: Value = serde_json::from_str(&ok_out.result_json).unwrap();
+        assert_eq!(ok_v["status"], json!("ok"));
+        assert_eq!(ok_v["ok"], json!(true));
+        assert_eq!(ok_v["isError"], json!(false));
+        assert_eq!(ok_v["serverId"], json!("01MA5B1JD51SN8P3DB6RNQ1WDG"));
+        assert_eq!(ok_v["toolName"], json!("t3_thread_read"));
+        assert_eq!(ok_v["executionHost"], json!("daemon_in_process"));
+        assert!(ok_v["text"].as_str().unwrap().contains("ok:t3_thread_read:th-42"));
+        assert!(!ok_v["text"].as_str().unwrap().contains("secret_token_1234567890"), "text must be redacted");
+        assert_eq!(ok_v["structured"]["thread"], json!("th-42"));
+        assert!(!ok_v["structured"]["leaked"].as_str().unwrap().contains("sk-proj-secret"), "structured must be redacted");
+
+        server_task.abort();
     }
 }
