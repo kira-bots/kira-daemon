@@ -205,10 +205,16 @@ pub async fn execute_github_self_update(
         .await
         .map_err(|e| OtaError::Download(format!("fetch release metadata: {e}")))?;
     if !meta_resp.status().is_success() {
-        return Err(OtaError::Download(format!(
-            "fetch release metadata HTTP {}",
-            meta_resp.status()
-        )));
+        let status = meta_resp.status();
+        let body = meta_resp.text().await.unwrap_or_default();
+        let gh_msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string));
+        let detail = match gh_msg {
+            Some(msg) if !msg.trim().is_empty() => format!("HTTP {status}: {}", msg.trim()),
+            _ => format!("HTTP {status}"),
+        };
+        return Err(OtaError::Download(format!("fetch release metadata {detail}")));
     }
     let release: GithubReleaseDto = meta_resp
         .json()
@@ -221,7 +227,7 @@ pub async fn execute_github_self_update(
         .trim_start_matches('v')
         .to_string();
 
-    if clean_tag.is_none() && target_version == current_version.trim() {
+    if compare_semver(&target_version, current_version.trim()) != std::cmp::Ordering::Greater {
         return Ok(GithubSelfUpdateReport {
             from_version: current_version.to_string(),
             to_version: target_version,
@@ -881,6 +887,100 @@ mod tests {
         .expect("already latest");
         assert!(second.already_latest);
 
+        // Running a newer RC/dev build (0.2.6-rc.7) against an older release (0.2.2) must NOT downgrade.
+        let newer = execute_github_self_update(
+            &pubkey_hex,
+            &bin,
+            "0.2.6-rc.7",
+            None,
+            Some(&base),
+            Some("kira-daemon-test-bin"),
+        )
+        .await
+        .expect("must not downgrade newer dev/RC build");
+        assert!(newer.already_latest);
+
         srv.abort();
+    }
+
+    #[test]
+    fn semver_ordering_handles_prereleases_and_prevents_downgrades() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_semver("0.2.6-rc.7", "0.2.4-rc.3"), Ordering::Greater);
+        assert_eq!(compare_semver("0.2.4-rc.3", "0.2.6-rc.7"), Ordering::Less);
+        assert_eq!(compare_semver("0.2.6", "0.2.6-rc.7"), Ordering::Greater);
+        assert_eq!(compare_semver("0.2.6-rc.7", "0.2.6"), Ordering::Less);
+        assert_eq!(compare_semver("0.2.6-rc.10", "0.2.6-rc.2"), Ordering::Greater);
+        assert_eq!(compare_semver("daemon-v0.2.6-rc.7+abc", "v0.2.6-rc.7"), Ordering::Equal);
+    }
+}
+
+/// SemVer 2.0.0 comparison supporting `daemon-v`/`v` prefixes, `+build` metadata, and `-prerelease` tags.
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn parse(raw: &str) -> (Vec<u64>, Vec<String>) {
+        let stripped = raw
+            .trim()
+            .trim_start_matches("daemon-v")
+            .trim_start_matches('v')
+            .split('+')
+            .next()
+            .unwrap_or("");
+        let (core_str, pre_str) = match stripped.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (stripped, None),
+        };
+        let core = core_str
+            .split('.')
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect::<Vec<_>>();
+        let pre = pre_str
+            .map(|p| {
+                p.split('.')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        (core, pre)
+    }
+
+    let (ac, ap) = parse(a);
+    let (bc, bp) = parse(b);
+    let max_core = ac.len().max(bc.len());
+    for i in 0..max_core {
+        let va = ac.get(i).copied().unwrap_or(0);
+        let vb = bc.get(i).copied().unwrap_or(0);
+        if va != vb {
+            return va.cmp(&vb);
+        }
+    }
+    match (ap.is_empty(), bp.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let max_pre = ap.len().max(bp.len());
+            for i in 0..max_pre {
+                match (ap.get(i), bp.get(i)) {
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(sa), Some(sb)) => {
+                        if sa == sb {
+                            continue;
+                        }
+                        match (sa.parse::<u64>().ok(), sb.parse::<u64>().ok()) {
+                            (Some(na), Some(nb)) => return na.cmp(&nb),
+                            (Some(_), None) => return Ordering::Less,
+                            (None, Some(_)) => return Ordering::Greater,
+                            (None, None) => return sa.cmp(sb),
+                        }
+                    }
+                    (None, None) => break,
+                }
+            }
+            Ordering::Equal
+        }
     }
 }

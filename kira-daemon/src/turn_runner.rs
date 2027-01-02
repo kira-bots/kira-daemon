@@ -1290,7 +1290,9 @@ impl TurnRunner {
         let mut executed_tool_names: Vec<String> = Vec::new();
         let mut last_compaction_step: Option<usize> = None;
         let mut consecutive_serial_exec_or_read: usize = 0;
-        let mut batch_nudge_sent = false;
+        let mut total_discovery_execs: usize = 0;
+        let mut budget_nudge_50_sent = false;
+        let mut budget_nudge_80_sent = false;
 
         for step in 0..max_steps {
             if step > 0 && now_unix_millis().saturating_sub(turn_started_ms) >= wall_clock_limit_ms {
@@ -1610,6 +1612,34 @@ impl TurnRunner {
                     } else {
                         consecutive_serial_exec_or_read = 0;
                     }
+                    let step_ran_discovery = tool_results_for_step.iter().any(|(tc, _, _, _, _)| {
+                        if tc.name != "daemon_workspace_exec" && tc.name != "daemon_exec" {
+                            return false;
+                        }
+                        let mut cmd_blob = tc
+                            .args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(arr) = tc.args.get("commands").and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    cmd_blob.push('\n');
+                                    cmd_blob.push_str(s);
+                                }
+                            }
+                        }
+                        let lower = cmd_blob.to_ascii_lowercase();
+                        lower.contains("find ")
+                            || lower.contains("locate ")
+                            || lower.contains("ls -r")
+                            || lower.contains("rg --files")
+                            || lower.contains("tree ")
+                    });
+                    if step_ran_discovery {
+                        total_discovery_execs += 1;
+                    }
 
                     let mut tool_summary_block = String::new();
                     for (tc, res_json, is_err, partial_failure, tool_tainted) in tool_results_for_step {
@@ -1648,11 +1678,36 @@ impl TurnRunner {
                             ));
                         }
                     }
-                    if !batch_nudge_sent && consecutive_serial_exec_or_read >= 3 {
-                        batch_nudge_sent = true;
-                        tool_summary_block.push_str(
-                            "[Efficiency Tip: Batch related shell checks in one daemon_workspace_exec(commands=[...]) or independent reads via tool_batch to minimize steps and token spend.]\n",
-                        );
+                    if consecutive_serial_exec_or_read >= 3
+                        && (consecutive_serial_exec_or_read == 3
+                            || (consecutive_serial_exec_or_read - 3) % 4 == 0)
+                    {
+                        tool_summary_block.push_str(&format!(
+                            "[Efficiency Tip: You ran {} consecutive single-command exec/read steps. Combine related shell checks in ONE daemon_workspace_exec(commands=[...]) or independent reads via tool_batch to minimize steps and token spend.]\n",
+                            consecutive_serial_exec_or_read
+                        ));
+                    }
+                    if step_ran_discovery
+                        && total_discovery_execs >= 3
+                        && (total_discovery_execs == 3 || total_discovery_execs % 3 == 0)
+                    {
+                        tool_summary_block.push_str(&format!(
+                            "[Efficiency Tip: You already ran filesystem path discovery ({total_discovery_execs}x). Reuse paths already in context instead of repeating find/ls scans.]\n"
+                        ));
+                    }
+                    if max_steps >= 10 {
+                        let used = step + 1;
+                        if !budget_nudge_50_sent && used >= max_steps / 2 {
+                            budget_nudge_50_sent = true;
+                            tool_summary_block.push_str(&format!(
+                                "[Step Budget Notice: step {used}/{max_steps} used (~50%). Stay focused on the user's primary request — avoid side-quests and batch remaining shell commands with daemon_workspace_exec(commands=[...]).]\n"
+                            ));
+                        } else if !budget_nudge_80_sent && used >= (max_steps * 4) / 5 {
+                            budget_nudge_80_sent = true;
+                            tool_summary_block.push_str(&format!(
+                                "[Step Budget Notice: step {used}/{max_steps} used (~80%). Complete only essential checks in batched calls and synthesize your final answer now before hitting the step limit.]\n"
+                            ));
+                        }
                     }
                     for hint in repeat_breaker_hints {
                         tool_summary_block.push_str(&hint);

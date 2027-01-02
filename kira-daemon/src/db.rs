@@ -2148,9 +2148,26 @@ fn configure_and_migrate(
            AND (
                error_text LIKE '%daemon restarted while turn was running%'
                OR error_text LIKE '%empty response%'
-           )
-           AND (steps > 0 OR tool_events_json != '[]' OR length(reply_text) > 0)",
+           )",
         [],
+    );
+    let _ = conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_chat_sync_chat_client_msg ON chat_sync_events(chat_id, client_msg_id);
+         DELETE FROM chat_sync_events
+         WHERE client_msg_id IS NOT NULL
+           AND TRIM(client_msg_id) != ''
+           AND cursor NOT IN (
+               SELECT keep_cursor FROM (
+                   SELECT chat_id, client_msg_id,
+                          COALESCE(
+                              MAX(CASE WHEN turn_id IS NOT NULL AND TRIM(turn_id) != '' THEN cursor END),
+                              MAX(cursor)
+                          ) AS keep_cursor
+                   FROM chat_sync_events
+                   WHERE client_msg_id IS NOT NULL AND TRIM(client_msg_id) != ''
+                   GROUP BY chat_id, client_msg_id
+               )
+           );",
     );
     Ok(())
 }
@@ -3494,13 +3511,125 @@ fn handle_command(
                 let now = now_unix_millis();
                 let created_at = if event.created_at > 0 { event.created_at } else { now };
                 let updated_at = if event.updated_at > 0 { event.updated_at } else { now };
+                let norm_cmid = event
+                    .client_msg_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 conn.execute_batch("BEGIN IMMEDIATE;")?;
                 let inner = (|| -> Result<i64, DbError> {
-                    // Delete & re-insert on conflict so updated message revisions advance the monotonic cursor cleanly.
+                    let mut turn_id = event.turn_id.clone();
+                    let mut model_id = event.model_id.clone();
+                    let mut provider_label = event.provider_label.clone();
+                    let mut usage_json = event.usage_json.clone();
+                    let mut steps = event.steps;
+                    let mut tool_events_json = event.tool_events_json.clone();
+                    let mut paused_reason = event.paused_reason.clone();
+                    let mut can_continue = event.can_continue;
+
+                    if let Some(ref cmid) = norm_cmid {
+                        let existing: Option<(
+                            i64,
+                            String,
+                            Option<String>,
+                            Option<String>,
+                            Option<String>,
+                            Option<String>,
+                            Option<i64>,
+                            Option<String>,
+                            Option<String>,
+                            i64,
+                        )> = conn
+                            .query_row(
+                                "SELECT cursor, text, turn_id, model_id, provider_label,
+                                        usage_json, steps, tool_events_json, paused_reason, can_continue
+                                 FROM chat_sync_events
+                                 WHERE chat_id = ?1 AND client_msg_id = ?2
+                                 ORDER BY (turn_id IS NOT NULL AND TRIM(turn_id) != '') DESC, cursor DESC
+                                 LIMIT 1",
+                                params![event.chat_id, cmid],
+                                |r| {
+                                    Ok((
+                                        r.get(0)?,
+                                        r.get(1)?,
+                                        r.get(2)?,
+                                        r.get(3)?,
+                                        r.get(4)?,
+                                        r.get(5)?,
+                                        r.get(6)?,
+                                        r.get(7)?,
+                                        r.get(8)?,
+                                        r.get(9)?,
+                                    ))
+                                },
+                            )
+                            .optional()?;
+                        if let Some((
+                            existing_cursor,
+                            existing_text,
+                            ex_turn_id,
+                            ex_model_id,
+                            ex_provider_label,
+                            ex_usage_json,
+                            ex_steps,
+                            ex_tool_events_json,
+                            ex_paused_reason,
+                            ex_can_continue,
+                        )) = existing
+                        {
+                            let existing_has_turn = ex_turn_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty());
+                            let incoming_has_turn = turn_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty());
+                            // Idempotency: a bare client push (turn_id=None) must never duplicate
+                            // or downgrade an already-recorded daemon turn row with identical/richer text.
+                            if existing_has_turn && !incoming_has_turn && existing_text == event.text {
+                                return Ok(existing_cursor);
+                            }
+                            if !incoming_has_turn {
+                                turn_id = ex_turn_id;
+                            }
+                            if model_id.is_none() {
+                                model_id = ex_model_id;
+                            }
+                            if provider_label.is_none() {
+                                provider_label = ex_provider_label;
+                            }
+                            if usage_json.is_none() {
+                                usage_json = ex_usage_json;
+                            }
+                            if steps.is_none() {
+                                steps = ex_steps;
+                            }
+                            if tool_events_json.is_none() {
+                                tool_events_json = ex_tool_events_json;
+                            }
+                            if paused_reason.is_none() {
+                                paused_reason = ex_paused_reason;
+                            }
+                            if !can_continue && ex_can_continue != 0 {
+                                can_continue = true;
+                            }
+                        }
+                    }
+
+                    // Delete & re-insert on conflict (by message_id OR client_msg_id) so updated
+                    // message revisions advance the monotonic cursor cleanly without duplicates.
                     conn.execute(
                         "DELETE FROM chat_sync_events WHERE chat_id = ?1 AND message_id = ?2",
                         params![event.chat_id, event.message_id],
                     )?;
+                    if let Some(ref cmid) = norm_cmid {
+                        conn.execute(
+                            "DELETE FROM chat_sync_events WHERE chat_id = ?1 AND client_msg_id = ?2",
+                            params![event.chat_id, cmid],
+                        )?;
+                    }
                     conn.execute(
                         "INSERT INTO chat_sync_events(
                             space_id, chat_id, message_id, client_msg_id, role, text, state,
@@ -3511,21 +3640,21 @@ fn handle_command(
                             event.space_id,
                             event.chat_id,
                             event.message_id,
-                            event.client_msg_id,
+                            norm_cmid,
                             event.role,
                             event.text,
                             event.state,
                             event.parent_id,
-                            event.model_id,
-                            event.provider_label,
-                            event.turn_id,
+                            model_id,
+                            provider_label,
+                            turn_id,
                             created_at,
                             updated_at,
-                            event.usage_json,
-                            event.steps,
-                            event.tool_events_json,
-                            event.paused_reason,
-                            if event.can_continue { 1i64 } else { 0i64 },
+                            usage_json,
+                            steps,
+                            tool_events_json,
+                            paused_reason,
+                            if can_continue { 1i64 } else { 0i64 },
                         ],
                     )?;
                     Ok(conn.last_insert_rowid())
@@ -3756,10 +3885,7 @@ fn handle_command(
                      SET status = 'interrupted',
                          finished_at = COALESCE(finished_at, ?1),
                          error_text = COALESCE(error_text, 'daemon restarted while turn was running'),
-                         can_continue = CASE
-                             WHEN steps > 0 OR tool_events_json != '[]' OR length(reply_text) > 0 THEN 1
-                             ELSE can_continue
-                         END
+                         can_continue = 1
                      WHERE status IN ('running', 'awaiting_approval')",
                     params![now],
                 )?;
@@ -4666,5 +4792,68 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "effect.outcome_unknown");
         assert_eq!(events[0].seq, 1);
+    }
+
+    #[tokio::test]
+    async fn chat_sync_upsert_deduplicates_by_client_msg_id_and_preserves_daemon_metadata() {
+        let db = DaemonDb::open_in_memory().expect("open db");
+        let now = now_unix_millis();
+        let c1 = db
+            .upsert_chat_sync_event(ChatSyncEventRow {
+                cursor: 0,
+                space_id: "sp1".into(),
+                chat_id: "ch1".into(),
+                message_id: "daemon_msg_1".into(),
+                client_msg_id: Some("daemon-turn:turn_123".into()),
+                role: "assistant".into(),
+                text: "Verified reply body".into(),
+                state: "complete".into(),
+                parent_id: None,
+                model_id: Some("gemini-4-helium".into()),
+                provider_label: Some("Gemini".into()),
+                turn_id: Some("turn_123".into()),
+                created_at: now,
+                updated_at: now,
+                usage_json: Some("{\"inputTokens\":100}".into()),
+                steps: Some(3),
+                tool_events_json: None,
+                paused_reason: None,
+                can_continue: false,
+            })
+            .await
+            .expect("insert daemon row");
+
+        // Bare client push with different local message_id, same client_msg_id, turn_id = None
+        // must be idempotent and NOT create a duplicate row or wipe turn_id/model_id.
+        let c2 = db
+            .upsert_chat_sync_event(ChatSyncEventRow {
+                cursor: 0,
+                space_id: "sp1".into(),
+                chat_id: "ch1".into(),
+                message_id: "phone_local_msg_99".into(),
+                client_msg_id: Some("daemon-turn:turn_123".into()),
+                role: "assistant".into(),
+                text: "Verified reply body".into(),
+                state: "complete".into(),
+                parent_id: None,
+                model_id: None,
+                provider_label: None,
+                turn_id: None,
+                created_at: now,
+                updated_at: now + 50,
+                usage_json: None,
+                steps: None,
+                tool_events_json: None,
+                paused_reason: None,
+                can_continue: false,
+            })
+            .await
+            .expect("duplicate client push");
+
+        assert_eq!(c1, c2, "identical bare client push must return existing cursor");
+        let rows = db.list_chat_sync_events_for_chat("ch1".into(), 10).await.unwrap();
+        assert_eq!(rows.len(), 1, "must never store duplicate client_msg_id rows");
+        assert_eq!(rows[0].turn_id.as_deref(), Some("turn_123"));
+        assert_eq!(rows[0].model_id.as_deref(), Some("gemini-4-helium"));
     }
 }
