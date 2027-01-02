@@ -2800,6 +2800,11 @@ impl RoutineScheduler {
         let mut summary = PushDispatchSummary::default();
         let now_ms = now_unix_millis();
         let mut deferred_devices: Vec<String> = Vec::new();
+        let mut prepared_deliveries: Vec<PreparedPushDelivery> = Vec::new();
+
+        // Phase 1 (under push_lock, <1ms): snapshot subscriptions, allocate & persist monotonic
+        // ChaCha20-Poly1305 nonces in SQLite, seal envelopes in memory, then DROP push_lock
+        // BEFORE performing any DNS/HTTP relay network I/O!
         {
             let _guard = self.push_lock.lock().await;
             let Ok(mut subs) = load_push_subscriptions(&self.db).await else {
@@ -2814,7 +2819,6 @@ impl RoutineScheduler {
             };
             summary.subscriptions = subs.len();
             let device_ids: Vec<String> = subs.keys().cloned().collect();
-            let mut delivered_dirty = false;
             for device_id in device_ids {
                 let already_delivered = subs
                     .get(&device_id)
@@ -2841,23 +2845,47 @@ impl RoutineScheduler {
                         continue;
                     }
                 }
-                match send_single_push(&self.db, &self.node_id, &mut subs, &mut hw, &device_id, &ev, now_ms).await {
-                    Ok(true) => {
-                        if let Some(sub) = subs.get_mut(&device_id) {
-                            sub.record_delivered_seq(ev.seq as i64);
-                        }
-                        delivered_dirty = true;
-                        summary.delivered += 1;
-                    }
-                    Ok(false) => {}
+                match prepare_single_push(&self.db, &self.node_id, &mut subs, &mut hw, &device_id, &ev, now_ms).await {
+                    Ok(Some(prepared)) => prepared_deliveries.push(prepared),
+                    Ok(None) => {}
                     Err(err) => {
                         summary.failed += 1;
-                        tracing::warn!(device_id = %device_id, error = %err, "E2EE push relay delivery failed");
+                        tracing::warn!(device_id = %device_id, error = %err, "E2EE push prepare failed");
                     }
                 }
             }
-            if delivered_dirty {
-                let _ = save_push_subscriptions(&self.db, &subs).await;
+        }
+
+        // Phase 2 (lock-free): perform SSRF-checked HTTP POST to push relays without holding `push_lock`!
+        let mut delivered_devices: Vec<String> = Vec::new();
+        for prepared in prepared_deliveries {
+            let device_id = prepared.device_id.clone();
+            match deliver_prepared_push(prepared).await {
+                Ok(()) => {
+                    delivered_devices.push(device_id);
+                    summary.delivered += 1;
+                }
+                Err(err) => {
+                    summary.failed += 1;
+                    tracing::warn!(device_id = %device_id, error = %err, "E2EE push relay delivery failed");
+                }
+            }
+        }
+
+        // Phase 3 (brief push_lock): record delivered seqs without clobbering concurrent registrations.
+        if !delivered_devices.is_empty() && ev.seq > 0 {
+            let _guard = self.push_lock.lock().await;
+            if let Ok(mut subs) = load_push_subscriptions(&self.db).await {
+                let mut dirty = false;
+                for device_id in delivered_devices {
+                    if let Some(sub) = subs.get_mut(&device_id) {
+                        sub.record_delivered_seq(ev.seq as i64);
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    let _ = save_push_subscriptions(&self.db, &subs).await;
+                }
             }
         }
         tracing::info!(
@@ -2882,49 +2910,70 @@ impl RoutineScheduler {
             let grace_ms = self.deferred_grace_ms;
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(grace_ms)).await;
-                let _guard = push_lock.lock().await;
-                let Ok(mut subs) = load_push_subscriptions(&db).await else {
-                    return;
-                };
-                let Ok(mut hw) = load_push_nonce_highwater(&db).await else {
-                    tracing::error!("failed to load push nonce highwater; aborting deferred push fail-closed");
-                    return;
-                };
-                let mut delivered_dirty = false;
-                let send_ms = now_unix_millis();
-                for device_id in deferred_devices {
-                    let acked = presence_map
-                        .read()
-                        .ok()
-                        .and_then(|m| m.get(&device_id).copied())
-                        .map(|p| deferred_ev.seq > 0 && p.last_acked_seq >= deferred_ev.seq)
-                        .unwrap_or(false);
-                    if acked {
-                        continue;
-                    }
-                    let should_send = subs
-                        .get(&device_id)
-                        .map(|sub| !(deferred_ev.seq > 0 && sub.delivered_seqs.contains(&(deferred_ev.seq as i64))))
-                        .unwrap_or(false);
-                    if !should_send {
-                        continue;
-                    }
-                    match send_single_push(&db, &node_id, &mut subs, &mut hw, &device_id, &deferred_ev, send_ms).await {
-                        Ok(true) => {
-                            if let Some(sub) = subs.get_mut(&device_id) {
-                                sub.record_delivered_seq(deferred_ev.seq as i64);
+                let mut prepared_deferred: Vec<PreparedPushDelivery> = Vec::new();
+                {
+                    let _guard = push_lock.lock().await;
+                    let Ok(mut subs) = load_push_subscriptions(&db).await else {
+                        return;
+                    };
+                    let Ok(mut hw) = load_push_nonce_highwater(&db).await else {
+                        tracing::error!("failed to load push nonce highwater; aborting deferred push fail-closed");
+                        return;
+                    };
+                    let send_ms = now_unix_millis();
+                    for device_id in deferred_devices {
+                        let acked = presence_map
+                            .read()
+                            .ok()
+                            .and_then(|m| m.get(&device_id).copied())
+                            .map(|p| deferred_ev.seq > 0 && p.last_acked_seq >= deferred_ev.seq)
+                            .unwrap_or(false);
+                        if acked {
+                            continue;
+                        }
+                        let should_send = subs
+                            .get(&device_id)
+                            .map(|sub| !(deferred_ev.seq > 0 && sub.delivered_seqs.contains(&(deferred_ev.seq as i64))))
+                            .unwrap_or(false);
+                        if !should_send {
+                            continue;
+                        }
+                        match prepare_single_push(&db, &node_id, &mut subs, &mut hw, &device_id, &deferred_ev, send_ms).await {
+                            Ok(Some(p)) => prepared_deferred.push(p),
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!(device_id = %device_id, error = %err, "deferred E2EE push prepare failed");
                             }
-                            delivered_dirty = true;
+                        }
+                    }
+                }
+                let mut delivered_deferred: Vec<String> = Vec::new();
+                for prepared in prepared_deferred {
+                    let device_id = prepared.device_id.clone();
+                    match deliver_prepared_push(prepared).await {
+                        Ok(()) => {
+                            delivered_deferred.push(device_id.clone());
                             tracing::info!(device_id = %device_id, seq = deferred_ev.seq, "deferred E2EE push relay delivered");
                         }
-                        Ok(false) => {}
                         Err(err) => {
                             tracing::warn!(device_id = %device_id, error = %err, "deferred E2EE push relay delivery failed");
                         }
                     }
                 }
-                if delivered_dirty {
-                    let _ = save_push_subscriptions(&db, &subs).await;
+                if !delivered_deferred.is_empty() && deferred_ev.seq > 0 {
+                    let _guard = push_lock.lock().await;
+                    if let Ok(mut subs) = load_push_subscriptions(&db).await {
+                        let mut dirty = false;
+                        for device_id in delivered_deferred {
+                            if let Some(sub) = subs.get_mut(&device_id) {
+                                sub.record_delivered_seq(deferred_ev.seq as i64);
+                                dirty = true;
+                            }
+                        }
+                        if dirty {
+                            let _ = save_push_subscriptions(&db, &subs).await;
+                        }
+                    }
                 }
             });
         }
@@ -3341,7 +3390,17 @@ fn format_thousands(num_str: &str) -> String {
     out
 }
 
-async fn send_single_push(
+struct PreparedPushDelivery {
+    device_id: String,
+    relay_url_raw: String,
+    req_body: Value,
+    seq: u64,
+    counter: u64,
+    redact_lock_screen: bool,
+    sound_name: String,
+}
+
+async fn prepare_single_push(
     db: &DaemonDb,
     node_id: &str,
     subs: &mut std::collections::BTreeMap<String, PushSubscriptionRecord>,
@@ -3349,31 +3408,24 @@ async fn send_single_push(
     device_id: &str,
     ev: &DaemonPushEvent,
     now_ms: i64,
-) -> Result<bool, String> {
+) -> Result<Option<PreparedPushDelivery>, String> {
     use base64::Engine as _;
 
     let (relay_url_raw, key_b64) = {
         let Some(sub) = subs.get(device_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         (sub.relay_url.clone(), sub.key_b64.clone())
     };
 
-    // 1. Validate push key and resolve + SSRF-pin relay_url BEFORE burning a nonce counter.
+    // 1. Validate push key and static URL syntax BEFORE burning a nonce counter.
     let key_vec = base64::engine::general_purpose::STANDARD
         .decode(&key_b64)
         .map_err(|_| "invalid push key base64".to_string())?;
     let key_arr: [u8; 32] = key_vec
         .try_into()
         .map_err(|_| "push key must be 32 bytes".to_string())?;
-    let (parsed_relay, (pinned_host, pinned_addr)) =
-        resolve_and_validate_push_relay_url(&relay_url_raw).await?;
-    let pinned_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(&pinned_host, pinned_addr)
-        .build()
-        .map_err(|e| format!("push client build: {e}"))?;
+    let _ = validate_push_relay_url_static(&relay_url_raw)?;
 
     let event_id = format!("daemon:{}:{}", node_id, ev.seq);
     let truncated_title: String = ev.title.chars().take(100).collect();
@@ -3418,11 +3470,11 @@ async fn send_single_push(
     };
 
     // 2. Cryptographic invariant: advance monotonic counter above persisted (kid, epoch) high-water
-    //    mark and commit BOTH high-water and subscription counter to SQLite BEFORE sealing or sending!
+    //    mark and commit BOTH high-water and subscription counter to SQLite BEFORE sealing or releasing `push_lock`!
     //    Fail closed if either SQLite write fails so a ChaCha20-Poly1305 nonce can NEVER be reused.
     let sub_snapshot = {
         let Some(sub) = subs.get_mut(device_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         let hw_key = push_nonce_hw_key(&sub.kid, sub.epoch);
         let prev_max = sub.counter.max(hw.get(&hw_key).copied().unwrap_or(0));
@@ -3452,13 +3504,13 @@ async fn send_single_push(
 
     let short_node: String = node_id.chars().take(12).collect();
     let collapse_id = format!("kira-{short_node}-{}", ev.seq);
-    let endpoint = format!("{}/v1/push", parsed_relay.as_str().trim_end_matches('/'));
     let sound_name = sub_snapshot
         .sound
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("kira_chime.caf");
+        .unwrap_or("kira_chime.caf")
+        .to_string();
     let eff_priority = ev
         .priority
         .as_deref()
@@ -3493,10 +3545,30 @@ async fn send_single_push(
         );
         req_obj.insert("deep_link".to_string(), json!(ev.deep_link));
     }
-    let req_body = Value::Object(req_obj);
+    Ok(Some(PreparedPushDelivery {
+        device_id: sub_snapshot.device_id,
+        relay_url_raw,
+        req_body: Value::Object(req_obj),
+        seq: ev.seq,
+        counter: sub_snapshot.counter,
+        redact_lock_screen: sub_snapshot.redact_lock_screen,
+        sound_name,
+    }))
+}
+
+async fn deliver_prepared_push(prepared: PreparedPushDelivery) -> Result<(), String> {
+    let (parsed_relay, (pinned_host, pinned_addr)) =
+        resolve_and_validate_push_relay_url(&prepared.relay_url_raw).await?;
+    let pinned_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&pinned_host, pinned_addr)
+        .build()
+        .map_err(|e| format!("push client build: {e}"))?;
+    let endpoint = format!("{}/v1/push", parsed_relay.as_str().trim_end_matches('/'));
     let mut resp = pinned_client
         .post(&endpoint)
-        .json(&req_body)
+        .json(&prepared.req_body)
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -3518,14 +3590,14 @@ async fn send_single_push(
         ));
     }
     tracing::info!(
-        device_id = %sub_snapshot.device_id,
-        seq = ev.seq,
-        counter = sub_snapshot.counter,
-        redacted = sub_snapshot.redact_lock_screen,
-        sound = %sound_name,
+        device_id = %prepared.device_id,
+        seq = prepared.seq,
+        counter = prepared.counter,
+        redacted = prepared.redact_lock_screen,
+        sound = %prepared.sound_name,
         "push relay accepted notification"
     );
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]

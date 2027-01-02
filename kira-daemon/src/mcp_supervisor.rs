@@ -245,6 +245,18 @@ impl McpSupervisor {
                 "vault grant {grant_id} is revoked"
             )));
         }
+        if !matches!(grant.scope.as_str(), "mcp_env" | "mcp_server") {
+            return Err(McpSupervisorError::Vault(format!(
+                "vault grant {grant_id} has invalid scope '{}' for MCP server",
+                grant.scope
+            )));
+        }
+        if grant.provider_or_server != server.server_id {
+            return Err(McpSupervisorError::Vault(format!(
+                "vault grant {grant_id} does not belong to MCP server '{}'",
+                server.server_id
+            )));
+        }
         if let Some(exp) = grant.expires_at {
             if exp <= crate::crypto::now_unix_millis() {
                 return Err(McpSupervisorError::Vault(format!(
@@ -1022,11 +1034,11 @@ impl McpSupervisor {
             return Err(McpSupervisorError::Protocol(detail));
         }
 
-        // Incremental Streamable HTTP / SSE framing — parse multi-line `data:` events
-        // as chunks arrive and return immediately when JSON-RPC response with matching `id == req_id` arrives
-        // instead of hanging until EOF on persistent SSE streams!
+        // Incremental Streamable HTTP / SSE framing — buffer raw bytes BEFORE UTF-8 decoding
+        // so multi-byte UTF-8 characters split across TCP chunks never corrupt into U+FFFD,
+        // and return immediately when JSON-RPC response with matching `id == req_id` arrives!
         if is_sse {
-            let mut text_buf = String::new();
+            let mut raw_buf: Vec<u8> = Vec::new();
             let mut total_bytes = 0usize;
             while let Some(chunk) = resp
                 .chunk()
@@ -1037,62 +1049,25 @@ impl McpSupervisor {
                 if total_bytes > MAX_HTTP_RESPONSE_BYTES {
                     return Err(McpSupervisorError::LineLimitExceeded);
                 }
-                text_buf.push_str(&String::from_utf8_lossy(&chunk));
-                let normalized = text_buf.replace("\r\n", "\n");
-                let mut parts: Vec<&str> = normalized.split("\n\n").collect();
-                let trailing = parts.pop().unwrap_or("").to_string();
-                for block in parts {
-                    let mut data_lines = Vec::new();
-                    for line in block.lines() {
-                        if let Some(d) = line.strip_prefix("data:") {
-                            data_lines.push(d.trim_start());
-                        }
-                    }
-                    if data_lines.is_empty() {
-                        continue;
-                    }
-                    let joined = data_lines.join("\n");
-                    let trimmed = joined.trim();
-                    if trimmed.is_empty() || trimmed == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                        let id_matches = v
-                            .get("id")
-                            .and_then(Value::as_u64)
-                            .map(|id| id == req_id)
-                            .unwrap_or(false);
-                        if id_matches && (v.get("result").is_some() || v.get("error").is_some()) {
-                            return Ok(HttpExchangeOutcome::Result {
-                                value: extract_jsonrpc_result(v)?,
-                                session_id: response_session_id,
-                            });
-                        }
+                raw_buf.extend_from_slice(&chunk);
+                while let Some((frame_end, delim_len)) = find_sse_frame_delimiter(&raw_buf) {
+                    let frame_bytes = raw_buf[..frame_end].to_vec();
+                    raw_buf.drain(..frame_end + delim_len);
+                    let block = String::from_utf8_lossy(&frame_bytes);
+                    if let Some(outcome) =
+                        parse_sse_jsonrpc_frame(&block, req_id, &response_session_id)?
+                    {
+                        return Ok(outcome);
                     }
                 }
-                text_buf = trailing;
             }
             // Check any final unterminated SSE frame at EOF.
-            let mut data_lines = Vec::new();
-            for line in text_buf.lines() {
-                if let Some(d) = line.strip_prefix("data:") {
-                    data_lines.push(d.trim_start());
-                }
-            }
-            if !data_lines.is_empty() {
-                let joined = data_lines.join("\n");
-                if let Ok(v) = serde_json::from_str::<Value>(joined.trim()) {
-                    let id_matches = v
-                        .get("id")
-                        .and_then(Value::as_u64)
-                        .map(|id| id == req_id)
-                        .unwrap_or(false);
-                    if id_matches && (v.get("result").is_some() || v.get("error").is_some()) {
-                        return Ok(HttpExchangeOutcome::Result {
-                            value: extract_jsonrpc_result(v)?,
-                            session_id: response_session_id,
-                        });
-                    }
+            if !raw_buf.is_empty() {
+                let block = String::from_utf8_lossy(&raw_buf);
+                if let Some(outcome) =
+                    parse_sse_jsonrpc_frame(&block, req_id, &response_session_id)?
+                {
+                    return Ok(outcome);
                 }
             }
             return Err(McpSupervisorError::Protocol(format!(
@@ -1214,6 +1189,61 @@ impl McpSupervisor {
             }
         }
     }
+}
+
+fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_sse_jsonrpc_frame(
+    block: &str,
+    req_id: u64,
+    response_session_id: &Option<String>,
+) -> Result<Option<HttpExchangeOutcome>, McpSupervisorError> {
+    let mut data_lines = Vec::new();
+    for raw_line in block.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(d) = line.strip_prefix("data:") {
+            data_lines.push(d.strip_prefix(' ').unwrap_or(d));
+        }
+    }
+    if data_lines.is_empty() {
+        return Ok(None);
+    }
+    let joined = data_lines.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return Ok(None);
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let id_matches = v
+            .get("id")
+            .and_then(Value::as_u64)
+            .map(|id| id == req_id)
+            .unwrap_or(false);
+        if id_matches && (v.get("result").is_some() || v.get("error").is_some()) {
+            return Ok(Some(HttpExchangeOutcome::Result {
+                value: extract_jsonrpc_result(v)?,
+                session_id: response_session_id.clone(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn has_oauth_refresh_config(vaulted: &HashMap<String, String>) -> bool {
@@ -2065,5 +2095,32 @@ for line in sys.stdin:
 
         server_task.abort();
         sup.shutdown_all().await;
+    }
+
+    #[test]
+    fn sse_parser_handles_split_multibyte_utf8_chunks() {
+        // Arabic + emoji multi-byte UTF-8 JSON-RPC response split mid-codepoint across two chunks.
+        let payload = "data: {\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"مرحبا 😀\"}]}}\n\n";
+        let raw = payload.as_bytes();
+        // Split right inside the 4-byte emoji UTF-8 sequence (0xF0 0x9F 0x98 0x80).
+        let split_at = raw.iter().position(|&b| b == 0xF0).unwrap() + 2;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&raw[..split_at]);
+        assert!(find_sse_frame_delimiter(&buf).is_none());
+        buf.extend_from_slice(&raw[split_at..]);
+        let (end, delim_len) = find_sse_frame_delimiter(&buf).expect("frame delimiter");
+        let frame_bytes = buf[..end].to_vec();
+        buf.drain(..end + delim_len);
+        let block = String::from_utf8_lossy(&frame_bytes);
+        let outcome = parse_sse_jsonrpc_frame(&block, 42, &Some("sess-utf8".into()))
+            .expect("parse ok")
+            .expect("matched req_id 42");
+        match outcome {
+            HttpExchangeOutcome::Result { value, session_id } => {
+                assert_eq!(session_id.as_deref(), Some("sess-utf8"));
+                assert_eq!(value["content"][0]["text"], json!("مرحبا 😀"));
+            }
+            _ => panic!("expected HttpExchangeOutcome::Result"),
+        }
     }
 }

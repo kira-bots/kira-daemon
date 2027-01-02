@@ -466,14 +466,14 @@ pub async fn execute_domain_tool(
         "note_read" => {
             let id = str_arg(args, &["id", "note_id", "noteId"]).ok_or_else(|| "note_read requires id".to_string())?;
             let row = db.get_synced_domain_item(DOMAIN_NOTES.into(), id.into()).await.map_err(|e| e.to_string())?
-                .filter(|r| !r.deleted)
+                .filter(|r| !r.deleted && r.space_id == space_id)
                 .ok_or_else(|| format!("note '{id}' not found"))?;
             Ok(json!({ "ok": true, "status": "ok", "note": parse_payload(&row) }))
         }
         "note_update" => {
             let id = str_arg(args, &["id", "note_id", "noteId"]).ok_or_else(|| "note_update requires id".to_string())?;
             let existing = db.get_synced_domain_item(DOMAIN_NOTES.into(), id.into()).await.map_err(|e| e.to_string())?
-                .filter(|r| !r.deleted)
+                .filter(|r| !r.deleted && r.space_id == space_id)
                 .ok_or_else(|| format!("note '{id}' not found"))?;
             let mut payload = parse_payload(&existing);
             if let Some(obj) = payload.as_object_mut() {
@@ -489,6 +489,9 @@ pub async fn execute_domain_tool(
         }
         "note_delete" => {
             let id = str_arg(args, &["id", "note_id", "noteId"]).ok_or_else(|| "note_delete requires id".to_string())?;
+            let _existing = db.get_synced_domain_item(DOMAIN_NOTES.into(), id.into()).await.map_err(|e| e.to_string())?
+                .filter(|r| !r.deleted && r.space_id == space_id)
+                .ok_or_else(|| format!("note '{id}' not found"))?;
             let saved = save_domain_item(db, DOMAIN_NOTES, id, space_id, json!({ "id": id, "deletedAt": now }), true, "daemon").await?;
             Ok(json!({ "ok": true, "status": "ok", "deleted": true, "id": id, "syncCursor": saved.sync_cursor }))
         }
@@ -529,7 +532,7 @@ pub async fn execute_domain_tool(
             let id = str_arg(args, &["checklist_id", "checklistId", "id"]).ok_or_else(|| "checklist_add_item requires checklist_id".to_string())?;
             let text = str_arg(args, &["text", "item", "label"]).ok_or_else(|| "checklist_add_item requires text".to_string())?;
             let existing = db.get_synced_domain_item(DOMAIN_CHECKLISTS.into(), id.into()).await.map_err(|e| e.to_string())?
-                .filter(|r| !r.deleted)
+                .filter(|r| !r.deleted && r.space_id == space_id)
                 .ok_or_else(|| format!("checklist '{id}' not found"))?;
             let mut payload = parse_payload(&existing);
             let item_id = new_id("chki");
@@ -545,7 +548,7 @@ pub async fn execute_domain_tool(
             let item_id = str_arg(args, &["item_id", "itemId", "item"]);
             let checked_opt = bool_arg(args, &["checked", "done"]);
             let existing = db.get_synced_domain_item(DOMAIN_CHECKLISTS.into(), id.into()).await.map_err(|e| e.to_string())?
-                .filter(|r| !r.deleted)
+                .filter(|r| !r.deleted && r.space_id == space_id)
                 .ok_or_else(|| format!("checklist '{id}' not found"))?;
             let mut payload = parse_payload(&existing);
             if let Some(arr) = payload.get_mut("items").and_then(Value::as_array_mut) {
@@ -566,6 +569,9 @@ pub async fn execute_domain_tool(
         }
         "checklist_delete" => {
             let id = str_arg(args, &["id", "checklist_id", "checklistId"]).ok_or_else(|| "checklist_delete requires id".to_string())?;
+            let _existing = db.get_synced_domain_item(DOMAIN_CHECKLISTS.into(), id.into()).await.map_err(|e| e.to_string())?
+                .filter(|r| !r.deleted && r.space_id == space_id)
+                .ok_or_else(|| format!("checklist '{id}' not found"))?;
             let saved = save_domain_item(db, DOMAIN_CHECKLISTS, id, space_id, json!({ "id": id, "deletedAt": now }), true, "daemon").await?;
             Ok(json!({ "ok": true, "status": "ok", "deleted": true, "id": id, "syncCursor": saved.sync_cursor }))
         }
@@ -603,7 +609,7 @@ pub async fn execute_domain_tool(
         "reminder_complete" => {
             let id = str_arg(args, &["id", "reminder_id", "reminderId"]).ok_or_else(|| "reminder_complete requires id".to_string())?;
             let existing = db.get_synced_domain_item(DOMAIN_REMINDERS.into(), id.into()).await.map_err(|e| e.to_string())?
-                .filter(|r| !r.deleted)
+                .filter(|r| !r.deleted && r.space_id == space_id)
                 .ok_or_else(|| format!("reminder '{id}' not found"))?;
             let mut payload = parse_payload(&existing);
             payload["completed"] = json!(true);
@@ -614,6 +620,9 @@ pub async fn execute_domain_tool(
         }
         "reminder_delete" => {
             let id = str_arg(args, &["id", "reminder_id", "reminderId"]).ok_or_else(|| "reminder_delete requires id".to_string())?;
+            let _existing = db.get_synced_domain_item(DOMAIN_REMINDERS.into(), id.into()).await.map_err(|e| e.to_string())?
+                .filter(|r| !r.deleted && r.space_id == space_id)
+                .ok_or_else(|| format!("reminder '{id}' not found"))?;
             let saved = save_domain_item(db, DOMAIN_REMINDERS, id, space_id, json!({ "id": id, "deletedAt": now }), true, "daemon").await?;
             Ok(json!({ "ok": true, "status": "ok", "deleted": true, "id": id, "syncCursor": saved.sync_cursor }))
         }
@@ -646,7 +655,7 @@ pub async fn execute_domain_tool(
         "life_item_update" => {
             let id = str_arg(args, &["id", "item_id", "itemId"]).ok_or_else(|| "life_item_update requires id".to_string())?;
             let existing = db.get_synced_domain_item(DOMAIN_LIFE_HUB.into(), id.into()).await.map_err(|e| e.to_string())?
-                .filter(|r| !r.deleted)
+                .filter(|r| !r.deleted && r.space_id == space_id)
                 .ok_or_else(|| format!("life item '{id}' not found"))?;
             let mut payload = parse_payload(&existing);
             if let Some(obj) = payload.as_object_mut() {
@@ -661,6 +670,9 @@ pub async fn execute_domain_tool(
         }
         "life_item_delete" => {
             let id = str_arg(args, &["id", "item_id", "itemId"]).ok_or_else(|| "life_item_delete requires id".to_string())?;
+            let _existing = db.get_synced_domain_item(DOMAIN_LIFE_HUB.into(), id.into()).await.map_err(|e| e.to_string())?
+                .filter(|r| !r.deleted && r.space_id == space_id)
+                .ok_or_else(|| format!("life item '{id}' not found"))?;
             let saved = save_domain_item(db, DOMAIN_LIFE_HUB, id, space_id, json!({ "id": id, "deletedAt": now }), true, "daemon").await?;
             Ok(json!({ "ok": true, "status": "ok", "deleted": true, "id": id, "syncCursor": saved.sync_cursor }))
         }
@@ -691,6 +703,9 @@ pub async fn execute_domain_tool(
         }
         "memory_delete" => {
             let id = str_arg(args, &["id", "memory_id", "memoryId"]).ok_or_else(|| "memory_delete requires id".to_string())?;
+            let _existing = db.get_synced_domain_item(DOMAIN_MEMORY.into(), id.into()).await.map_err(|e| e.to_string())?
+                .filter(|r| !r.deleted && r.space_id == space_id)
+                .ok_or_else(|| format!("memory '{id}' not found"))?;
             let saved = save_domain_item(db, DOMAIN_MEMORY, id, space_id, json!({ "id": id, "deletedAt": now }), true, "daemon").await?;
             Ok(json!({ "ok": true, "status": "ok", "deleted": true, "id": id, "syncCursor": saved.sync_cursor }))
         }
@@ -756,13 +771,13 @@ pub async fn execute_domain_tool(
         }
         "calendar_update" => {
             let id = str_arg(args, &["id", "event_id", "eventId"]).ok_or_else(|| "calendar_update requires event_id".to_string())?;
-            let mut payload = db
+            let existing = db
                 .get_synced_domain_item(DOMAIN_CALENDAR.into(), id.into())
                 .await
                 .map_err(|e| e.to_string())?
-                .filter(|r| !r.deleted)
-                .map(|r| parse_payload(&r))
-                .unwrap_or_else(|| json!({ "id": id, "spaceId": space_id }));
+                .filter(|r| !r.deleted && r.space_id == space_id)
+                .ok_or_else(|| format!("calendar event '{id}' not found"))?;
+            let mut payload = parse_payload(&existing);
             if let Some(obj) = payload.as_object_mut() {
                 if let Some(t) = str_arg(args, &["title", "summary"]) { obj.insert("title".into(), json!(t)); }
                 if let Some(s) = i64_arg(args, &["start_ms", "startMs", "start"]) { obj.insert("startMs".into(), json!(s)); }
@@ -797,6 +812,12 @@ pub async fn execute_domain_tool(
         }
         "calendar_delete" => {
             let id = str_arg(args, &["id", "event_id", "eventId"]).ok_or_else(|| "calendar_delete requires event_id".to_string())?;
+            let _existing = db
+                .get_synced_domain_item(DOMAIN_CALENDAR.into(), id.into())
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|r| !r.deleted && r.space_id == space_id)
+                .ok_or_else(|| format!("calendar event '{id}' not found"))?;
             let saved = save_domain_item(db, DOMAIN_CALENDAR, id, space_id, json!({ "id": id, "deletedAt": now }), true, "daemon").await?;
             let mut_id = new_id("calmut");
             let _ = save_domain_item(
@@ -845,6 +866,15 @@ async fn save_domain_item(
     deleted: bool,
     source: &str,
 ) -> Result<SyncedDomainItemRow, String> {
+    if let Some(existing) = db
+        .get_synced_domain_item(domain.to_string(), item_id.to_string())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        if existing.space_id != space_id {
+            return Err(format!("item '{item_id}' not found in space '{space_id}'"));
+        }
+    }
     let row = SyncedDomainItemRow {
         domain: domain.to_string(),
         item_id: item_id.to_string(),
@@ -1080,5 +1110,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(muts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cross_space_idor_blocked_for_domain_reads_updates_and_deletes() {
+        let db = DaemonDb::open_in_memory().unwrap();
+        let created = execute_domain_tool(
+            &db,
+            "space_a",
+            None,
+            "note_create",
+            &json!({ "id": "note_secret_1", "title": "Private A", "body": "Secret content" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["note"]["id"], json!("note_secret_1"));
+
+        // space_b must NOT be able to read, update, delete, or overwrite space_a's note!
+        assert!(execute_domain_tool(&db, "space_b", None, "note_read", &json!({ "id": "note_secret_1" })).await.is_err());
+        assert!(execute_domain_tool(&db, "space_b", None, "note_update", &json!({ "id": "note_secret_1", "title": "Hijacked" })).await.is_err());
+        assert!(execute_domain_tool(&db, "space_b", None, "note_delete", &json!({ "id": "note_secret_1" })).await.is_err());
+        assert!(execute_domain_tool(&db, "space_b", None, "note_create", &json!({ "id": "note_secret_1", "title": "Overwrite" })).await.is_err());
+
+        // space_a still owns and reads its untouched note.
+        let still_a = execute_domain_tool(&db, "space_a", None, "note_read", &json!({ "id": "note_secret_1" }))
+            .await
+            .unwrap();
+        assert_eq!(still_a["note"]["title"], json!("Private A"));
     }
 }

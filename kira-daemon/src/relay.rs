@@ -391,6 +391,26 @@ pub fn daemon_relay_ws_url(relay_base_url: &str, node_id: &str) -> String {
     format!("{ws_base}/v1/node/{node_id}")
 }
 
+/// Validates an untrusted `triggerId` from the relay before interpolating into an internal Axum URI.
+/// Allows only ASCII alphanumeric, `_`, and `-` (1..=64 bytes) — blocking `/`, `..`, `?`, `#`, etc.
+pub(crate) fn is_valid_trigger_id(trigger_id: &str) -> bool {
+    !trigger_id.is_empty()
+        && trigger_id.len() <= 64
+        && trigger_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_routine_edge_disconnect(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("connection reset without closing handshake")
+        || lower.contains("unexpected-eof")
+        || lower.contains("unexpected eof")
+        || lower.contains("unexpectedeof")
+        || lower.contains("close_notify")
+        || lower.contains("cleanclose")
+}
+
 /// Spawns the persistent outbound Kira Link relay connector with automatic exponential backoff.
 pub fn spawn_outbound_relay_connector(
     state: Arc<AppState>,
@@ -400,21 +420,57 @@ pub fn spawn_outbound_relay_connector(
         let mut backoff_secs = 1u64;
         loop {
             let ws_url = daemon_relay_ws_url(&relay_base_url, &state.identity.node_id);
-            let started_at = std::time::Instant::now();
-            match run_outbound_relay_session(state.clone(), &ws_url).await {
+            let mut connected_at: Option<std::time::Instant> = None;
+            let session_res =
+                run_outbound_relay_session(state.clone(), &ws_url, &mut connected_at).await;
+            let connected_secs = connected_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let healthy_session = connected_secs >= 120;
+            match session_res {
                 Ok(()) => {
                     backoff_secs = 1;
-                    tracing::info!(relay = %relay_base_url, "kira-link relay session closed cleanly; reconnecting");
+                    let delay = if healthy_session {
+                        let jitter_ms = 100 + (OsRng.next_u64() % 101);
+                        tracing::info!(
+                            relay = %relay_base_url,
+                            connected_secs,
+                            reconnect_ms = jitter_ms,
+                            "kira-link relay session closed cleanly; reconnecting quickly"
+                        );
+                        Duration::from_millis(jitter_ms)
+                    } else {
+                        tracing::info!(
+                            relay = %relay_base_url,
+                            connected_secs,
+                            "kira-link relay session closed cleanly; reconnecting"
+                        );
+                        Duration::from_secs(1)
+                    };
+                    tokio::time::sleep(delay).await;
+                    continue;
                 }
                 Err(err) => {
-                    // Reset backoff after a healthy established session so routine periodic edge resets
-                    // reconnect in 1s instead of escalating to 30s outage windows.
-                    if started_at.elapsed() >= Duration::from_secs(15) {
+                    if healthy_session && is_routine_edge_disconnect(&err) {
+                        backoff_secs = 1;
+                        let jitter_ms = 100 + (OsRng.next_u64() % 101);
+                        tracing::info!(
+                            relay = %relay_base_url,
+                            connected_secs,
+                            reconnect_ms = jitter_ms,
+                            reason = %err,
+                            "kira-link relay routine edge recycle; reconnecting quickly"
+                        );
+                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                        continue;
+                    }
+                    // Reset backoff after a moderately established session, preserving exponential
+                    // backoff + WARN on short-lived or repeated failures.
+                    if connected_secs >= 15 {
                         backoff_secs = 1;
                     }
                     tracing::warn!(
                         relay = %relay_base_url,
                         backoff_secs,
+                        connected_secs,
                         error = %err,
                         "kira-link relay disconnected; retrying"
                     );
@@ -426,7 +482,11 @@ pub fn spawn_outbound_relay_connector(
     })
 }
 
-async fn run_outbound_relay_session(state: Arc<AppState>, ws_url: &str) -> Result<(), String> {
+async fn run_outbound_relay_session(
+    state: Arc<AppState>,
+    ws_url: &str,
+    connected_at: &mut Option<std::time::Instant>,
+) -> Result<(), String> {
     let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| format!("ws connect: {e}"))?;
@@ -474,6 +534,7 @@ async fn run_outbound_relay_session(state: Arc<AppState>, ws_url: &str) -> Resul
     if ack_val.get("type").and_then(Value::as_str) != Some("registered") {
         return Err(format!("relay rejected registration: {ack_text}"));
     }
+    *connected_at = Some(std::time::Instant::now());
     tracing::info!(node_id = %state.identity.node_id, ws_url = %ws_url, "kira-link outbound relay connected");
 
     // 4. Process incoming opaque E2EE client envelopes concurrently with periodic keepalive pings,
@@ -482,7 +543,12 @@ async fn run_outbound_relay_session(state: Arc<AppState>, ws_url: &str) -> Resul
     let dispatch_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RELAY_DISPATCHES));
     let (tx, mut rx) = mpsc::channel::<String>(64);
     let mut writer_task = tokio::spawn(async move {
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+        let ping_period = Duration::from_secs(25);
+        let mut ping_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + ping_period,
+            ping_period,
+        );
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 Some(payload) = rx.recv() => {
@@ -492,7 +558,9 @@ async fn run_outbound_relay_session(state: Arc<AppState>, ws_url: &str) -> Resul
                 }
                 _ = ping_interval.tick() => {
                     // P2-2: Send both protocol-level WebSocket Ping and JSON keepalive to prevent edge TCP/TLS resets.
-                    let _ = write.send(ClientWsMsg::Ping(Vec::new().into())).await;
+                    if write.send(ClientWsMsg::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
                     let ping = json!({ "type": "ping" }).to_string();
                     if write.send(ClientWsMsg::Text(ping.into())).await.is_err() {
                         break;
@@ -549,6 +617,18 @@ async fn run_outbound_relay_session(state: Arc<AppState>, ws_url: &str) -> Resul
                     let auth_hdr = val.get("authorization").and_then(Value::as_str).map(ToString::to_string);
                     let sig_hdr = val.get("signature").and_then(Value::as_str).map(ToString::to_string);
                     if !req_id.is_empty() && !trigger_id.is_empty() {
+                        if !is_valid_trigger_id(&trigger_id) {
+                            tracing::warn!(trigger_id = %trigger_id, "rejected invalid relay triggerId");
+                            let rejected = json!({
+                                "type": "trigger_resp",
+                                "reqId": req_id,
+                                "nodeId": state.identity.node_id,
+                                "status": 400,
+                                "body": json!({ "error": "invalid_trigger_id" }).to_string(),
+                            });
+                            let _ = tx.try_send(rejected.to_string());
+                            continue;
+                        }
                         match dispatch_sem.clone().try_acquire_owned() {
                             Ok(permit) => {
                                 let router = shared_router.clone();
@@ -1087,5 +1167,24 @@ mod tests {
             .await
             .insert((node_b.clone(), "same_req_1".to_string()), wait_b_tx);
         assert_eq!(state.pending.lock().await.len(), 2);
+    }
+
+    #[test]
+    fn trigger_id_validation_and_routine_edge_disconnect_detection() {
+        assert!(is_valid_trigger_id("trig_a1b2c3-Z9"));
+        assert!(is_valid_trigger_id("webhook-01"));
+        assert!(!is_valid_trigger_id(""));
+        assert!(!is_valid_trigger_id("../local/tool"));
+        assert!(!is_valid_trigger_id("a/b"));
+        assert!(!is_valid_trigger_id("trig?x=1"));
+        assert!(!is_valid_trigger_id("trig#frag"));
+        assert!(!is_valid_trigger_id("trig.dot"));
+        assert!(!is_valid_trigger_id(&"a".repeat(65)));
+
+        assert!(is_routine_edge_disconnect("ws read: WebSocket protocol error: Connection reset without closing handshake"));
+        assert!(is_routine_edge_disconnect("ws read: IO error: peer closed connection without sending TLS close_notify"));
+        assert!(is_routine_edge_disconnect("unexpected-eof"));
+        assert!(is_routine_edge_disconnect("CleanClose"));
+        assert!(!is_routine_edge_disconnect("ws connect: IO error: Network is unreachable"));
     }
 }

@@ -1850,6 +1850,7 @@ fn configure_and_migrate(
 
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA journal_size_limit = 8388608;
          PRAGMA synchronous = FULL;
          PRAGMA temp_store = MEMORY;
          PRAGMA foreign_keys = ON;
@@ -2130,7 +2131,11 @@ fn configure_and_migrate(
             cost_usd REAL NOT NULL DEFAULT 0.0,
             created_at INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_routine_usage_log_rt ON routine_usage_log(routine_id, created_at DESC);",
+        CREATE INDEX IF NOT EXISTS idx_routine_usage_log_rt ON routine_usage_log(routine_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_event_log_kind_seq ON daemon_event_log(kind, seq DESC);
+        CREATE INDEX IF NOT EXISTS idx_routines_idempotency ON routines(idempotency_key) WHERE idempotency_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_turns_status_started ON daemon_turns(status, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_occ_scheduled_for ON scheduled_occurrence(scheduled_for_ms DESC);",
     )?;
 
     // Part A #7 one-time idempotent migration: historical step_limit_reached turns must be `paused`

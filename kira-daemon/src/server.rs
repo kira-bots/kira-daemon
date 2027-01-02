@@ -51,8 +51,30 @@ pub struct AppState {
     pub browser_handler: Arc<dyn DaemonBrowserHandler>,
     pub turn_runner: Arc<crate::turn_runner::TurnRunner>,
     pub debug_logs_lock: Arc<std::sync::Mutex<()>>,
+    pub ota_in_progress: Arc<std::sync::atomic::AtomicBool>,
     pub started_at_secs: i64,
     pub loopback_token: String,
+}
+
+struct OtaLockGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl OtaLockGuard {
+    fn try_acquire(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .ok()
+        .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for OtaLockGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn load_or_create_loopback_token(data_dir: &std::path::Path) -> String {
@@ -150,12 +172,19 @@ impl AppState {
             browser_handler: browser_arc,
             turn_runner,
             debug_logs_lock: Arc::new(std::sync::Mutex::new(())),
+            ota_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             started_at_secs: now_unix_secs(),
             loopback_token,
         })
     }
 
     pub fn host_info(&self) -> HostInfoDto {
+        let ota_configured = self
+            .config
+            .release_pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let mut capabilities = vec![
             "routines.cron".to_string(),
             "schedules.once".to_string(),
@@ -174,8 +203,6 @@ impl AppState {
             "mcp.stdio".to_string(),
             "mcp.http".to_string(),
             "vault.xchacha20".to_string(),
-            "ota.ed25519".to_string(),
-            "daemon.self_update".to_string(),
             "sync.hub".to_string(),
             "sync.chat_delta".to_string(),
             "turn.offload".to_string(),
@@ -193,6 +220,11 @@ impl AppState {
             "push.e2ee".to_string(),
             "push.notify".to_string(),
         ];
+        if ota_configured {
+            capabilities.push("ota".to_string());
+            capabilities.push("ota.ed25519".to_string());
+            capabilities.push("daemon.self_update".to_string());
+        }
         capabilities.extend(self.browser_handler.capabilities());
         capabilities.sort();
         capabilities.dedup();
@@ -210,6 +242,7 @@ impl AppState {
             } else {
                 "locked".to_string()
             },
+            ota_configured,
             capabilities,
             detected_services: detect_local_services(&self.config.ollama_base_url),
         }
@@ -228,6 +261,8 @@ pub struct HostInfoDto {
     pub spki_sha256: String,
     pub host_pubkey_hex: String,
     pub status: String,
+    #[serde(default)]
+    pub ota_configured: bool,
     pub capabilities: Vec<String>,
     pub detected_services: Vec<String>,
 }
@@ -2199,6 +2234,13 @@ async fn dispatch_rpc(
             }))
         }
         "daemon.self_update" => {
+            let Some(ota_guard) = OtaLockGuard::try_acquire(&state.ota_in_progress) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "ota_in_progress",
+                    "An OTA update is already in progress".into(),
+                ));
+            };
             let Some(release_pk) = state
                 .config
                 .release_pubkey_hex
@@ -2266,6 +2308,7 @@ async fn dispatch_rpc(
                 let browser = state.browser_handler.clone();
                 let db = state.db.clone();
                 schedule_self_restart_with_cleanup(current_bin, move || async move {
+                    let _guard = ota_guard;
                     tracing::info!(
                         "OTA restart: shutting down MCP servers, hibernating browser sessions, and checkpointing SQLite WAL"
                     );
@@ -2421,25 +2464,27 @@ pub(crate) async fn wait_child_bounded(
 
 pub(crate) fn redact_forensic_text(raw: &str) -> String {
     let mut out = raw.to_string();
-    // P1-11: Redact EVERY occurrence (case-insensitively) of every secret marker, not just the first!
+    // P0-1: Redact EVERY occurrence (case-insensitively) of secret markers safely across UTF-8 boundaries,
+    // including multi-token `Authorization: Basic/Token/Bot/Bearer/ApiKey/Digest <credential>` values!
     for marker in [
+        "authorization:",
         "bearer ",
         "x-api-key:",
         "x-api-key=",
-        "authorization:",
         "auth_token=",
         "ct0=",
         "sk-",
         "aiza",
         "ghp_",
         "gho_",
+        "github_pat_",
         "xoxb-",
         "xoxp-",
         "/bot",
     ] {
         let mut cursor = 0usize;
         let mut iterations = 0usize;
-        while cursor < out.len() && iterations < 64 {
+        while cursor < out.len() && iterations < 256 {
             iterations += 1;
             let lower_tail = out[cursor..].to_ascii_lowercase();
             let Some(rel_idx) = lower_tail.find(marker) else {
@@ -2450,10 +2495,33 @@ pub(crate) fn redact_forensic_text(raw: &str) -> String {
                 break;
             }
             let rest = &out[abs_start..];
-            // Skip whitespace after header markers like "authorization: "
-            let leading_ws = rest.len() - rest.trim_start_matches(' ').len();
-            let val_start = abs_start + leading_ws;
-            let val_tail = &out[val_start..];
+            // Skip ASCII horizontal whitespace after header markers like "authorization: "
+            let leading_ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            let mut val_start = abs_start + leading_ws;
+            if val_start >= out.len() {
+                break;
+            }
+            let mut val_tail = &out[val_start..];
+
+            if marker == "authorization:" {
+                if let Some(first_ws) = val_tail.find(|c: char| c == ' ' || c == '\t') {
+                    let scheme = &val_tail[..first_ws];
+                    if matches!(
+                        scheme.to_ascii_lowercase().as_str(),
+                        "basic" | "bearer" | "token" | "bot" | "apikey" | "api-key" | "digest"
+                    ) {
+                        let after_scheme = &val_tail[first_ws..];
+                        let scheme_ws = after_scheme.len()
+                            - after_scheme.trim_start_matches([' ', '\t']).len();
+                        val_start += first_ws + scheme_ws;
+                        if val_start >= out.len() {
+                            break;
+                        }
+                        val_tail = &out[val_start..];
+                    }
+                }
+            }
+
             if val_tail.starts_with("[REDACTED]") {
                 cursor = val_start + "[REDACTED]".len();
                 continue;
@@ -2468,8 +2536,13 @@ pub(crate) fn redact_forensic_text(raw: &str) -> String {
                 let suffix = &out[val_start + token_len..];
                 out = format!("{prefix}[REDACTED]{suffix}");
                 cursor = val_start + "[REDACTED]".len();
+            } else if token_len > 0 {
+                cursor = val_start + token_len;
             } else {
-                cursor = val_start + token_len.max(1);
+                // Advance by full UTF-8 character width so multi-byte Unicode whitespace
+                // (e.g. U+00A0 NBSP, U+2003, U+3000) can NEVER land mid-codepoint and panic!
+                let step = val_tail.chars().next().map_or(1, char::len_utf8);
+                cursor = val_start + step;
             }
         }
     }
@@ -3113,14 +3186,28 @@ pub(crate) async fn handle_mcp_upsert_server(
 
     // Seal auth_token, headers, and/or env directly into the encrypted daemon vault (`env_grant_id`).
     // Plaintext tokens/headers are NEVER persisted in `hosted_mcp_servers`.
-    let mut env_grant_id = params
+    let explicit_env_grant_id = params
         .get("env_grant_id")
         .or_else(|| params.get("envGrantId"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| existing.as_ref().and_then(|e| e.env_grant_id.clone()));
+        .map(ToString::to_string);
+    if let Some(ref gid) = explicit_env_grant_id {
+        if let Ok(Some(g)) = db.get_vault_grant(gid.clone()).await {
+            if !matches!(g.scope.as_str(), "mcp_env" | "mcp_server")
+                || g.provider_or_server != server_id
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "invalid_env_grant",
+                    format!("vault grant '{gid}' does not belong to MCP server '{server_id}'"),
+                ));
+            }
+        }
+    }
+    let existing_env_grant_id = existing.as_ref().and_then(|e| e.env_grant_id.clone());
+    let mut env_grant_id = explicit_env_grant_id.or_else(|| existing_env_grant_id.clone());
 
     let mut env_map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let mut has_secret_payload = false;
@@ -3204,7 +3291,35 @@ pub(crate) async fn handle_mcp_upsert_server(
         let grant_id = env_grant_id
             .clone()
             .unwrap_or_else(|| format!("mcp_env_{server_id}"));
-        let payload_bytes = serde_json::to_vec(&env_map).map_err(|e| {
+        // P1-1: Merge partial secret updates into existing vaulted env/OAuth map instead of wiping OAuth tokens!
+        let mut merged_env: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        if let Some(ref prev_gid) = existing_env_grant_id {
+            if let Ok(Some(prev_grant)) = db.get_vault_grant(prev_gid.clone()).await {
+                if !prev_grant.revoked
+                    && matches!(prev_grant.scope.as_str(), "mcp_env" | "mcp_server")
+                    && prev_grant.provider_or_server == server_id
+                {
+                    if let Ok(plain) = vault.open_grant(
+                        &prev_grant.grant_id,
+                        &prev_grant.scope,
+                        &prev_grant.sealed(),
+                    ) {
+                        if let Ok(prev_map) =
+                            serde_json::from_slice::<std::collections::BTreeMap<String, String>>(
+                                &plain,
+                            )
+                        {
+                            merged_env = prev_map;
+                        }
+                    }
+                }
+            }
+        }
+        for (k, v) in env_map {
+            merged_env.insert(k, v);
+        }
+        let payload_bytes = serde_json::to_vec(&merged_env).map_err(|e| {
             (StatusCode::INTERNAL_SERVER_ERROR, "serde_error", e.to_string())
         })?;
         let sealed = vault
@@ -3790,10 +3905,13 @@ pub(crate) async fn handle_routines_update(
                 }
                 if let Some(m) = new_message {
                     if let Some(s) = arr.iter_mut().find(|s| matches!(s.get("kind").and_then(Value::as_str), Some("template") | Some("notify"))) {
-                        s["template"] = json!(m);
-                        s["message"] = json!(m);
+                        if s.get("kind").and_then(Value::as_str) == Some("template") {
+                            s["prompt"] = json!(m);
+                        } else {
+                            s["message"] = json!(m);
+                        }
                     } else {
-                        arr.push(json!({ "kind": "template", "template": m }));
+                        arr.push(json!({ "kind": "template", "prompt": m }));
                     }
                 }
             }
@@ -6009,6 +6127,224 @@ async fn execute_approved_effect(
                 Err((_, _, msg)) => ("failed", None, Some(msg)),
             }
         }
+    } else if effect.kind == "daemon.admin_tool" {
+        let tool = payload
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+        match tool {
+            "daemon_mcp_add" | "daemon_mcp_update" => {
+                match handle_mcp_upsert_server(
+                    &state.db,
+                    &state.vault,
+                    &state.mcp,
+                    &params,
+                    tool == "daemon_mcp_update",
+                )
+                .await
+                {
+                    Ok(v) => ("succeeded", Some(v.to_string()), None),
+                    Err((_, _, msg)) => ("failed", None, Some(msg)),
+                }
+            }
+            "daemon_mcp_remove" => {
+                let server_id = params
+                    .get("server_id")
+                    .or_else(|| params.get("serverId"))
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                state.mcp.stop_server(&server_id).await;
+                let deleted = state.db.delete_mcp_server(server_id.clone()).await.unwrap_or(false);
+                (
+                    "succeeded",
+                    Some(json!({ "status": "ok", "ok": true, "serverId": server_id, "deleted": deleted }).to_string()),
+                    None,
+                )
+            }
+            "daemon_secret_set" => {
+                match crate::workflow_kit::handle_secrets_set(&state.db, &state.vault, &params).await {
+                    Ok(v) => ("succeeded", Some(v.to_string()), None),
+                    Err((_, _, msg)) => ("failed", None, Some(msg)),
+                }
+            }
+            "daemon_secret_delete" => {
+                match crate::workflow_kit::handle_secrets_delete(&state.db, &params).await {
+                    Ok(v) => ("succeeded", Some(v.to_string()), None),
+                    Err((_, _, msg)) => ("failed", None, Some(msg)),
+                }
+            }
+            "daemon_connector_upsert" => {
+                match crate::workflow_kit::handle_connectors_upsert(&state.db, &state.vault, &params).await {
+                    Ok(v) => ("succeeded", Some(v.to_string()), None),
+                    Err((_, _, msg)) => ("failed", None, Some(msg)),
+                }
+            }
+            "daemon_connector_delete" => {
+                match crate::workflow_kit::handle_connectors_delete(&state.db, &params).await {
+                    Ok(v) => ("succeeded", Some(v.to_string()), None),
+                    Err((_, _, msg)) => ("failed", None, Some(msg)),
+                }
+            }
+            "daemon_connector_test" => {
+                match crate::workflow_kit::handle_connectors_test(&state.db, &params).await {
+                    Ok(v) => ("succeeded", Some(v.to_string()), None),
+                    Err((_, _, msg)) => ("failed", None, Some(msg)),
+                }
+            }
+            "daemon_trigger_create" | "daemon_trigger_update" => {
+                let is_update = tool == "daemon_trigger_update";
+                let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+                let trigger_id = params
+                    .get("trigger_id")
+                    .or_else(|| params.get("triggerId"))
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("trig_{}", crate::crypto::random_hex(6)));
+                let existing = triggers.get(&trigger_id).cloned();
+                if is_update && existing.is_none() {
+                    return ("failed", None, Some(format!("unknown trigger '{trigger_id}'")));
+                }
+                let routine_id = params
+                    .get("routine_id")
+                    .or_else(|| params.get("routineId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| existing.as_ref().map(|e| e.routine_id.clone()));
+                let Some(routine_id) = routine_id else {
+                    return ("failed", None, Some("routine_id is required".to_string()));
+                };
+                let label = params
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| existing.as_ref().map(|e| e.label.clone()))
+                    .unwrap_or_else(|| trigger_id.clone());
+                let auth_mode = params
+                    .get("auth_mode")
+                    .or_else(|| params.get("authMode"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| existing.as_ref().map(|e| e.auth_mode.clone()))
+                    .unwrap_or_else(|| "both".to_string());
+                let rate_limit = params
+                    .get("rate_limit_per_min")
+                    .or_else(|| params.get("rateLimitPerMin"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v.clamp(1, 600) as u32)
+                    .or_else(|| existing.as_ref().map(|e| e.rate_limit_per_min))
+                    .unwrap_or(30);
+                let enabled = params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .or_else(|| existing.as_ref().map(|e| e.enabled))
+                    .unwrap_or(true);
+                let allowed_senders: Vec<String> = params
+                    .get("allowed_senders")
+                    .or_else(|| params.get("allowedSenders"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                    .or_else(|| existing.as_ref().map(|e| e.allowed_senders.clone()))
+                    .unwrap_or_default();
+                let mut secret_sha256 = existing.as_ref().and_then(|e| e.secret_sha256.clone());
+                let mut secret_grant_id = existing.as_ref().and_then(|e| e.secret_grant_id.clone());
+                let mut created_secret: Option<String> = None;
+                let explicit_secret = params
+                    .get("secret")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if !is_update || explicit_secret.is_some() {
+                    let sec = explicit_secret.unwrap_or_else(|| crate::crypto::random_hex(24));
+                    let gid = format!("trig_{}", crate::crypto::random_hex(8));
+                    if let Ok(sealed) = state.vault.seal_grant(&gid, "inbound_trigger", sec.as_bytes()) {
+                        let _ = state
+                            .db
+                            .upsert_vault_grant(VaultGrantRow {
+                                grant_id: gid.clone(),
+                                scope: "inbound_trigger".to_string(),
+                                label: format!("trigger:{trigger_id}"),
+                                provider_or_server: trigger_id.clone(),
+                                nonce_hex: sealed.nonce_hex,
+                                ciphertext_b64: sealed.ciphertext_b64,
+                                expires_at: None,
+                                created_at: now_unix_millis(),
+                                revoked: false,
+                            })
+                            .await;
+                        secret_sha256 = Some(hex::encode(sha2::Sha256::digest(sec.as_bytes())));
+                        secret_grant_id = Some(gid);
+                        created_secret = Some(sec);
+                    }
+                }
+                triggers.insert(
+                    trigger_id.clone(),
+                    crate::autonomy::InboundTriggerRecord {
+                        trigger_id: trigger_id.clone(),
+                        label: label.clone(),
+                        routine_id: routine_id.clone(),
+                        auth_mode,
+                        secret_sha256,
+                        secret_grant_id,
+                        rate_limit_per_min: rate_limit,
+                        allowed_senders,
+                        enabled,
+                        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(now_unix_millis),
+                        last_fired_at: existing.as_ref().and_then(|e| e.last_fired_at),
+                        fire_count: existing.as_ref().map(|e| e.fire_count).unwrap_or(0),
+                    },
+                );
+                let _ = crate::autonomy::save_inbound_triggers(&state.db, &triggers).await;
+                let mut resp = json!({
+                    "status": "ok",
+                    "ok": true,
+                    "triggerId": trigger_id,
+                    "routineId": routine_id,
+                    "label": label,
+                    "enabled": enabled,
+                    "endpointPath": format!("/v1/triggers/{trigger_id}"),
+                });
+                if let Some(s) = created_secret {
+                    resp["secret"] = json!(s);
+                }
+                ("succeeded", Some(resp.to_string()), None)
+            }
+            "daemon_trigger_delete" => {
+                let trigger_id = params
+                    .get("trigger_id")
+                    .or_else(|| params.get("triggerId"))
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut triggers = crate::autonomy::load_inbound_triggers(&state.db).await;
+                let deleted = triggers.remove(&trigger_id).is_some();
+                let _ = crate::autonomy::save_inbound_triggers(&state.db, &triggers).await;
+                (
+                    "succeeded",
+                    Some(json!({ "status": "ok", "ok": true, "deleted": deleted, "triggerId": trigger_id }).to_string()),
+                    None,
+                )
+            }
+            _ => (
+                "failed",
+                None,
+                Some(format!("unsupported daemon.admin_tool '{tool}'")),
+            ),
+        }
     } else {
         (
             "failed",
@@ -6427,7 +6763,16 @@ async fn handle_ota_update(State(state): State<Arc<AppState>>, req: Request<Body
         Ok(r) => r,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("invalid OTA JSON: {e}")),
     };
-    let Some(release_pk) = state.config.release_pubkey_hex.as_deref() else {
+    let Some(_ota_guard) = OtaLockGuard::try_acquire(&state.ota_in_progress) else {
+        return api_error(StatusCode::CONFLICT, "An OTA update is already in progress");
+    };
+    let Some(release_pk) = state
+        .config
+        .release_pubkey_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return api_error(
             StatusCode::PRECONDITION_FAILED,
             "OTA release_pubkey_hex is not configured",
@@ -7573,5 +7918,30 @@ mod tests {
             std::path::Path::new("/home/u/.git-credentials"),
             &state.config.data_dir
         ));
+    }
+
+    #[test]
+    fn redact_forensic_text_unicode_whitespace_and_auth_schemes_plus_ota_guard() {
+        // 1. Multi-byte Unicode whitespace right after a secret marker must NEVER panic on char boundary!
+        let nbsp = format!("leak sk-\u{00A0}x and sk-\u{3000}y and bearer \u{2003}z");
+        let redacted_ws = redact_forensic_text(&nbsp);
+        assert!(redacted_ws.contains("sk-"));
+
+        // 2. Authorization: Basic / Token / Bot / Bearer credentials must be redacted cleanly.
+        let auth_line = "Authorization: Basic dXNlcjpwYXNzMTIz | Authorization: Token tok_abcdef123456 | Authorization: Bot 123456789:ABCDEFGH | Authorization: Bearer eyJhbGciOiJIUzI1NiJ9";
+        let redacted_auth = redact_forensic_text(auth_line);
+        assert!(!redacted_auth.contains("dXNlcjpwYXNzMTIz"), "Basic creds leaked: {redacted_auth}");
+        assert!(!redacted_auth.contains("tok_abcdef123456"), "Token creds leaked: {redacted_auth}");
+        assert!(!redacted_auth.contains("123456789:ABCDEFGH"), "Bot creds leaked: {redacted_auth}");
+        assert!(!redacted_auth.contains("eyJhbGciOiJIUzI1NiJ9"), "Bearer creds leaked: {redacted_auth}");
+        assert_eq!(redacted_auth.matches("[REDACTED]").count(), 4);
+
+        // 3. OtaLockGuard prevents concurrent OTA runs and releases cleanly on drop.
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let g1 = OtaLockGuard::try_acquire(&flag);
+        assert!(g1.is_some());
+        assert!(OtaLockGuard::try_acquire(&flag).is_none(), "second concurrent OTA lock must fail");
+        drop(g1);
+        assert!(OtaLockGuard::try_acquire(&flag).is_some(), "lock must release after guard drop");
     }
 }

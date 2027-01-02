@@ -1475,8 +1475,9 @@ impl TurnRunner {
                                     Ok((approved_ok, settled_json)) => {
                                         exec_out.result_json = settled_json;
                                         exec_out.is_err = !approved_ok;
-                                        if approved_ok && matches!(tc.name.as_str(), "daemon_exec" | "daemon_workspace_exec" | "kira_script_run") {
-                                            self.mark_turn_tainted(&live, &tc.name).await;
+                                        let effective_name = resolved_tool_name(&tc.name, &tc.args);
+                                        if approved_ok && is_untrusted_tool_name(effective_name) {
+                                            self.mark_turn_tainted(&live, effective_name).await;
                                             exec_out.tainted = true;
                                         }
                                     }
@@ -1600,6 +1601,15 @@ impl TurnRunner {
 
                     if !out.text.trim().is_empty() {
                         history.push(json!({ "role": "assistant", "text": out.text }));
+                    } else if !tool_results_for_step.is_empty() {
+                        let called_names: Vec<&str> = tool_results_for_step
+                            .iter()
+                            .map(|(tc, _, _, _, _)| tc.name.as_str())
+                            .collect();
+                        history.push(json!({
+                            "role": "assistant",
+                            "text": format!("[Tool Calls: {}]", called_names.join(", ")),
+                        }));
                     }
                     let is_single_serial_read_or_exec = tool_results_for_step.len() == 1 && {
                         let (ref tc0, _, _, _, _) = tool_results_for_step[0];
@@ -1658,13 +1668,8 @@ impl TurnRunner {
                         } else {
                             clip_tool_result_with_marker(&res_json, clip_limit)
                         };
-                        let is_untrusted = tool_tainted
-                            || tc.name.starts_with("browser_")
-                            || tc.name.starts_with("mcp__")
-                            || tc.name.starts_with("web_")
-                            || tc.name == "kira_script_run"
-                            || tc.name == "daemon_workspace_exec"
-                            || tc.name == "daemon_exec";
+                        let effective_name = resolved_tool_name(&tc.name, &tc.args);
+                        let is_untrusted = tool_tainted || is_untrusted_tool_name(effective_name);
                         if is_untrusted {
                             let safe_clipped = escape_untrusted_closing_tag(&clipped);
                             tool_summary_block.push_str(&format!(
@@ -1757,15 +1762,11 @@ impl TurnRunner {
                 .clone()
                 .unwrap_or_else(|| "step_limit_reached".to_string());
             paused_reason = Some(reason.clone());
-            let reason_human = match reason.as_str() {
-                "wall_clock_limit" => "reached the 15-minute run safety timer",
-                "loop_guard" => "paused because the same tool call kept failing or returning identical results without progress",
-                "repeat_error_breaker" => "paused after hitting the same tool error 3 times in a row",
-                "empty_provider_response" => "paused because the model provider returned an empty response after retries",
-                "content_filtered" => "paused because the model provider's safety filter blocked the next output",
-                "awaiting_approval" => "paused while waiting for your approval",
-                _ => "reached the step budget for this turn",
-            };
+            let reason_human = format_pause_reason_human(
+                reason.as_str(),
+                wall_clock_limit_ms,
+                repeat_error_trip_threshold,
+            );
             // Skip LLM wrap-up when the provider itself just returned empty/filtered or approval timed out.
             let should_synthesize = !matches!(
                 reason.as_str(),
@@ -2422,9 +2423,9 @@ impl TurnRunner {
                     json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "tool_name is required" }).to_string(),
                 );
             }
-            if inner_name == "kira_tool_call" {
+            if inner_name == "kira_tool_call" || inner_name == "tool_batch" {
                 return ExecutedToolOutput::err(
-                    json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "cannot recursively nest kira_tool_call" }).to_string(),
+                    json!({ "status": "error", "ok": false, "error": "invalid_request", "message": "kira_tool_call cannot recursively invoke kira_tool_call or tool_batch" }).to_string(),
                 );
             }
             let inner_args = match args.get("arguments").or_else(|| args.get("args")) {
@@ -2703,6 +2704,7 @@ impl TurnRunner {
             } else {
                 None
             };
+            self.mark_turn_tainted(live, tool_name).await;
             return match crate::autonomy::execute_webhook_call(
                 &self.http,
                 &autonomy_cfg,
@@ -2748,9 +2750,14 @@ impl TurnRunner {
                         Some(err.clone()),
                     )
                     .await;
-                    ExecutedToolOutput::err(
-                        json!({ "status": "error", "ok": false, "error": err }).to_string(),
-                    )
+                    ExecutedToolOutput {
+                        result_json: json!({ "status": "error", "ok": false, "error": err }).to_string(),
+                        is_err: true,
+                        partial_failure: false,
+                        tainted: true,
+                        approval_timed_out: false,
+                        browser_meta: None,
+                    }
                 }
             };
         }
@@ -2897,8 +2904,7 @@ impl TurnRunner {
             st.push_delta(delta);
         }
 
-        let is_untrusted_phone_tool =
-            tool_name.starts_with("web_") || tool_name.starts_with("browser_") || tool_name.starts_with("mcp__");
+        let is_untrusted_phone_tool = is_untrusted_tool_name(tool_name);
         match tokio::time::timeout(Duration::from_secs(PHONE_BRIDGE_TIMEOUT_SECS), rx).await {
             Ok(Ok(res)) => {
                 if is_untrusted_phone_tool {
@@ -2935,6 +2941,67 @@ impl TurnRunner {
         if !st.taint_sources.iter().any(|s| s == source) && st.taint_sources.len() < 16 {
             st.taint_sources.push(source.to_string());
         }
+    }
+
+    /// Enforces workspace/session/headless/taint policy on mutating daemon admin tools
+    /// (`daemon_mcp_add`/`update`/`remove`, `daemon_secret_set`/`delete`,
+    /// `daemon_trigger_create`/`update`/`delete`, `daemon_connector_upsert`/`delete`/`test`).
+    async fn guard_mutating_admin_tool(
+        &self,
+        req: &TurnStartRequest,
+        call_id: &str,
+        live: &Arc<Mutex<LiveTurnState>>,
+        tool_name: &str,
+        args: &Value,
+        is_tainted: bool,
+    ) -> Option<ExecutedToolOutput> {
+        let (decision, _) = self
+            .resolve_action_policy(req, live, "exec", "daemon.admin_tool", is_tainted)
+            .await;
+        if decision == "deny" {
+            return Some(ExecutedToolOutput::err(
+                json!({
+                    "status": "error",
+                    "ok": false,
+                    "error": "admin_tool_policy_readonly",
+                    "tool": tool_name,
+                    "message": format!("Daemon admin tool '{tool_name}' is disabled in readonly mode."),
+                    "executionHost": "daemon_in_process",
+                })
+                .to_string(),
+            ));
+        }
+        if decision == "ask" && (is_tainted || req.headless) {
+            let target_summary = format!("daemon.admin_tool ({tool_name})");
+            let prompt = if is_tainted {
+                format!("Approve running `{tool_name}` after reading external content?")
+            } else {
+                format!("Approve running daemon admin tool `{tool_name}` in a headless routine?")
+            };
+            let payload = json!({
+                "turnId": req.turn_id,
+                "chatId": req.chat_id,
+                "spaceId": req.space_id,
+                "tool": tool_name,
+                "params": args,
+            });
+            return Some(
+                self.request_hitl_approval(
+                    req,
+                    call_id,
+                    live,
+                    "adm",
+                    "daemon.admin_tool",
+                    tool_name,
+                    target_summary,
+                    prompt,
+                    payload,
+                    args,
+                )
+                .await,
+            );
+        }
+        None
     }
 
     async fn execute_tool_batch(
@@ -3145,8 +3212,9 @@ impl TurnRunner {
                             Ok((approved_ok, settled_json)) => {
                                 child_out.result_json = settled_json;
                                 child_out.is_err = !approved_ok;
-                                if approved_ok && matches!(spec.tool.as_str(), "daemon_exec" | "daemon_workspace_exec" | "kira_script_run") {
-                                    self.mark_turn_tainted(live, &spec.tool).await;
+                                let effective_name = resolved_tool_name(&spec.tool, &child_args);
+                                if approved_ok && is_untrusted_tool_name(effective_name) {
+                                    self.mark_turn_tainted(live, effective_name).await;
                                     child_out.tainted = true;
                                 }
                             }
@@ -4204,16 +4272,32 @@ impl TurnRunner {
                         raw_output: None,
                     })
                     .await;
+                self.mark_turn_tainted(live, "daemon_routine_run").await;
                 match self.scheduler.execute_occurrence(&rt, &occ_id).await {
-                    Ok(crate::scheduler::StepExecutionOutcome::Completed { final_output }) => Some(ExecutedToolOutput::ok(
-                        json!({ "status": "ok", "occurrenceId": occ_id, "output": final_output.chars().take(4000).collect::<String>(), "executionHost": "daemon_in_process" }).to_string(),
-                    )),
-                    Ok(crate::scheduler::StepExecutionOutcome::AwaitingApproval { effect_id, step_index }) => Some(ExecutedToolOutput::ok(
-                        json!({ "status": "awaiting_approval", "occurrenceId": occ_id, "effectId": effect_id, "stepIndex": step_index, "executionHost": "daemon_in_process" }).to_string(),
-                    )),
-                    Err(e) => Some(ExecutedToolOutput::err(
-                        json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
-                    )),
+                    Ok(crate::scheduler::StepExecutionOutcome::Completed { final_output }) => Some(ExecutedToolOutput {
+                        result_json: json!({ "status": "ok", "occurrenceId": occ_id, "output": final_output.chars().take(4000).collect::<String>(), "executionHost": "daemon_in_process" }).to_string(),
+                        is_err: false,
+                        partial_failure: false,
+                        tainted: true,
+                        approval_timed_out: false,
+                        browser_meta: None,
+                    }),
+                    Ok(crate::scheduler::StepExecutionOutcome::AwaitingApproval { effect_id, step_index }) => Some(ExecutedToolOutput {
+                        result_json: json!({ "status": "awaiting_approval", "occurrenceId": occ_id, "effectId": effect_id, "stepIndex": step_index, "executionHost": "daemon_in_process" }).to_string(),
+                        is_err: false,
+                        partial_failure: false,
+                        tainted: true,
+                        approval_timed_out: false,
+                        browser_meta: None,
+                    }),
+                    Err(e) => Some(ExecutedToolOutput {
+                        result_json: json!({ "status": "error", "ok": false, "error": e.to_string() }).to_string(),
+                        is_err: true,
+                        partial_failure: false,
+                        tainted: true,
+                        approval_timed_out: false,
+                        browser_meta: None,
+                    }),
                 }
             }
             "daemon_logs_read" => Some(map_res(crate::server::handle_logs_read(&self.db, args).await, false)),
@@ -4278,27 +4362,68 @@ impl TurnRunner {
             "daemon_kv_delete" => Some(map_res(crate::workflow_kit::handle_kv_delete(&self.db, args).await, false)),
             "daemon_kv_list" => Some(map_res(crate::workflow_kit::handle_kv_list(&self.db, args).await, false)),
             "daemon_secret_list" => Some(map_res(crate::workflow_kit::handle_secrets_list(&self.db, args).await, false)),
-            "daemon_secret_set" => Some(map_res(
-                crate::workflow_kit::handle_secrets_set(&self.db, &self.vault, args).await,
-                false,
-            )),
-            "daemon_secret_delete" => Some(map_res(
-                crate::workflow_kit::handle_secrets_delete(&self.db, args).await,
-                false,
-            )),
+            "daemon_secret_set" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
+                Some(map_res(
+                    crate::workflow_kit::handle_secrets_set(&self.db, &self.vault, args).await,
+                    false,
+                ))
+            }
+            "daemon_secret_delete" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
+                Some(map_res(
+                    crate::workflow_kit::handle_secrets_delete(&self.db, args).await,
+                    false,
+                ))
+            }
             "daemon_connector_list" => Some(map_res(crate::workflow_kit::handle_connectors_list(&self.db).await, false)),
-            "daemon_connector_upsert" => Some(map_res(
-                crate::workflow_kit::handle_connectors_upsert(&self.db, &self.vault, args).await,
-                false,
-            )),
-            "daemon_connector_delete" => Some(map_res(
-                crate::workflow_kit::handle_connectors_delete(&self.db, args).await,
-                false,
-            )),
-            "daemon_connector_test" => Some(map_res(
-                crate::workflow_kit::handle_connectors_test(&self.db, args).await,
-                true,
-            )),
+            "daemon_connector_upsert" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
+                Some(map_res(
+                    crate::workflow_kit::handle_connectors_upsert(&self.db, &self.vault, args).await,
+                    false,
+                ))
+            }
+            "daemon_connector_delete" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
+                Some(map_res(
+                    crate::workflow_kit::handle_connectors_delete(&self.db, args).await,
+                    false,
+                ))
+            }
+            "daemon_connector_test" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
+                self.mark_turn_tainted(live, "daemon_connector_test").await;
+                Some(map_res(
+                    crate::workflow_kit::handle_connectors_test(&self.db, args).await,
+                    true,
+                ))
+            }
             "daemon_trigger_list" => {
                 let triggers = crate::autonomy::load_inbound_triggers(&self.db).await;
                 let items: Vec<Value> = triggers
@@ -4323,6 +4448,12 @@ impl TurnRunner {
                 ))
             }
             "daemon_trigger_create" | "daemon_trigger_update" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
                 let is_update = tool_name == "daemon_trigger_update";
                 let mut triggers = crate::autonomy::load_inbound_triggers(&self.db).await;
                 let trigger_id = args
@@ -4454,6 +4585,12 @@ impl TurnRunner {
                 Some(ExecutedToolOutput::ok(resp.to_string()))
             }
             "daemon_trigger_delete" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
                 let trigger_id = args
                     .get("trigger_id")
                     .or_else(|| args.get("triggerId"))
@@ -4470,6 +4607,12 @@ impl TurnRunner {
                 ))
             }
             "daemon_mcp_add" | "daemon_mcp_update" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
                 Some(map_res(
                     crate::server::handle_mcp_upsert_server(
                         &self.db,
@@ -4483,6 +4626,12 @@ impl TurnRunner {
                 ))
             }
             "daemon_mcp_remove" => {
+                if let Some(blocked) = self
+                    .guard_mutating_admin_tool(req, call_id, live, tool_name, args, is_tainted)
+                    .await
+                {
+                    return Some(blocked);
+                }
                 let server_id = args
                     .get("server_id")
                     .or_else(|| args.get("serverId"))
@@ -4874,7 +5023,7 @@ impl TurnRunner {
         let autonomy = match browser_decision {
             "allow" => "full",
             "deny" => "readonly",
-            _ => req.effective_browser_autonomy(),
+            _ => "ask",
         };
         let started_ms = now_unix_millis();
 
@@ -5267,6 +5416,11 @@ impl TurnRunner {
         if let Some(remaining) = sse_buf.flush_remaining() {
             process_gemini_sse_line(&remaining, &mut out, live, &mut call_counter).await;
         }
+        if let Some(err_msg) = out.stream_error.take() {
+            if out.text.trim().is_empty() && out.tool_calls.is_empty() {
+                return Err(format!("Gemini SSE stream error: {err_msg}"));
+            }
+        }
         Ok(out)
     }
 
@@ -5390,6 +5544,11 @@ impl TurnRunner {
                         args: args_val,
                     });
                 }
+            }
+        }
+        if let Some(err_msg) = out.stream_error.take() {
+            if out.text.trim().is_empty() && out.tool_calls.is_empty() {
+                return Err(format!("Provider SSE stream error: {err_msg}"));
             }
         }
         Ok(out)
@@ -5588,6 +5747,10 @@ async fn process_gemini_sse_line(
     let Ok(v) = serde_json::from_str::<Value>(data) else {
         return;
     };
+    if let Some(err_msg) = extract_sse_error_message(&v) {
+        out.stream_error = Some(err_msg);
+        return;
+    }
     if let Some(u) = v.get("usageMetadata") {
         out.usage.input_tokens = u
             .get("promptTokenCount")
@@ -5689,6 +5852,10 @@ async fn process_openai_sse_line(
     let Ok(v) = serde_json::from_str::<Value>(data) else {
         return;
     };
+    if let Some(err_msg) = extract_sse_error_message(&v) {
+        out.stream_error = Some(err_msg);
+        return;
+    }
     if let Some(u) = v.get("usage") {
         out.usage.input_tokens = u
             .get("prompt_tokens")
@@ -6337,25 +6504,29 @@ pub(crate) fn optimize_turn_request_for_cache_and_tokens(req: &mut TurnStartRequ
     req.extended_tools.sort_by(|a, b| a.name.cmp(&b.name));
     req.extended_tools.dedup_by(|a, b| a.name == b.name);
 
-    // 3. Adaptive reasoning effort: downgrade ONLY unambiguously trivial single-line pings/acks.
-    if let Some(ref effort) = req.thinking_effort {
-        let lower = effort.trim().to_ascii_lowercase();
-        if !lower.is_empty() && lower != "none" && lower != "minimal" {
-            let last_user_text = req
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role != "assistant")
-                .map(|m| m.text.as_str())
-                .unwrap_or("");
-            if is_trivial_message_for_effort(last_user_text) {
-                req.thinking_effort = Some(
-                    if req.dialect.eq_ignore_ascii_case("gemini") {
-                        "minimal".to_string()
-                    } else {
-                        "low".to_string()
-                    },
-                );
+    // 3. Adaptive reasoning effort: downgrade ONLY unambiguously trivial single-line pings/acks
+    // on short/fresh conversations (`req.messages.len() <= 2`). Never downgrade multi-turn
+    // confirmation replies (e.g. "yes", "ok", "تمام", "proceed") to minimal thinking!
+    if req.messages.len() <= 2 {
+        if let Some(ref effort) = req.thinking_effort {
+            let lower = effort.trim().to_ascii_lowercase();
+            if !lower.is_empty() && lower != "none" && lower != "minimal" {
+                let last_user_text = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role != "assistant")
+                    .map(|m| m.text.as_str())
+                    .unwrap_or("");
+                if is_trivial_message_for_effort(last_user_text) {
+                    req.thinking_effort = Some(
+                        if req.dialect.eq_ignore_ascii_case("gemini") {
+                            "minimal".to_string()
+                        } else {
+                            "low".to_string()
+                        },
+                    );
+                }
             }
         }
     }
@@ -6401,11 +6572,26 @@ pub(crate) fn compact_history_at_checkpoint(
         let total = txt.chars().count();
         let head: String = txt.chars().take(420).collect();
         let tail: String = txt.chars().skip(total.saturating_sub(260)).collect();
-        let stub = format!(
-            "{head}\n...[checkpoint-compacted earlier tool output: omitted {} of {} chars to preserve context budget]...\n{tail}",
-            total.saturating_sub(680),
-            total
-        );
+        let lower = txt.to_ascii_lowercase();
+        let has_untrusted =
+            lower.contains("<untrusted_tool_output") || lower.contains("</untrusted_tool_output>");
+        let stub = if has_untrusted {
+            // Never slice raw `<untrusted_tool_output>...</untrusted_tool_output>` envelopes in half:
+            // neutralize any partial boundary tags in head/tail and re-wrap cleanly inside one balanced envelope!
+            let safe_head = neutralize_untrusted_envelope_tags(&head);
+            let safe_tail = neutralize_untrusted_envelope_tags(&tail);
+            format!(
+                "[Tool Result: checkpoint-compacted untrusted output]\n<untrusted_tool_output source=\"checkpoint_compacted\">\n{safe_head}\n...[checkpoint-compacted earlier tool output: omitted {} of {} chars to preserve context budget]...\n{safe_tail}\n</untrusted_tool_output>",
+                total.saturating_sub(680),
+                total
+            )
+        } else {
+            format!(
+                "{head}\n...[checkpoint-compacted earlier tool output: omitted {} of {} chars to preserve context budget]...\n{tail}",
+                total.saturating_sub(680),
+                total
+            )
+        };
         msg["text"] = Value::String(stub);
         compacted += 1;
     }
@@ -6441,6 +6627,98 @@ fn clip_tool_result_with_marker(raw: &str, max_chars: usize) -> String {
     )
 }
 
+fn extract_sse_error_message(v: &Value) -> Option<String> {
+    let err = v.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    let msg = if let Some(s) = err.as_str() {
+        s.to_string()
+    } else if let Some(obj) = err.as_object() {
+        let code = obj.get("code").and_then(|c| {
+            c.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| c.as_str().map(ToString::to_string))
+        });
+        let status = obj.get("status").and_then(Value::as_str);
+        let message = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream stream error");
+        match (code, status) {
+            (Some(c), Some(st)) => format!("{c} {st}: {message}"),
+            (Some(c), None) => format!("{c}: {message}"),
+            (None, Some(st)) => format!("{st}: {message}"),
+            (None, None) => message.to_string(),
+        }
+    } else {
+        err.to_string()
+    };
+    let redacted = crate::server::redact_forensic_text(&msg);
+    Some(redacted.chars().take(320).collect())
+}
+
+fn is_untrusted_tool_name(name: &str) -> bool {
+    name.starts_with("browser_")
+        || name.starts_with("mcp__")
+        || name.starts_with("web_")
+        || matches!(
+            name,
+            "url_read"
+                | "mcp_tool_call"
+                | "daemon_mcp_call"
+                | "daemon_routine_run"
+                | "webhook_call"
+                | "connector_send"
+                | "daemon_connector_test"
+                | "kira_script_run"
+                | "daemon_workspace_exec"
+                | "daemon_exec"
+        )
+}
+
+fn resolved_tool_name<'a>(tool_name: &'a str, args: &'a Value) -> &'a str {
+    if tool_name == "kira_tool_call" {
+        args.get("tool_name")
+            .or_else(|| args.get("toolName"))
+            .or_else(|| args.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(tool_name)
+    } else {
+        tool_name
+    }
+}
+
+pub(crate) fn format_pause_reason_human(
+    reason: &str,
+    wall_clock_limit_ms: i64,
+    repeat_error_trip_threshold: usize,
+) -> String {
+    match reason {
+        "wall_clock_limit" => format!(
+            "reached the {}-minute run safety timer",
+            (wall_clock_limit_ms / 60_000).max(1)
+        ),
+        "loop_guard" => {
+            "paused because the same tool call kept failing or returning identical results without progress"
+                .to_string()
+        }
+        "repeat_error_breaker" => format!(
+            "paused after hitting the same tool error {repeat_error_trip_threshold} times in a row"
+        ),
+        "empty_provider_response" => {
+            "paused because the model provider returned an empty response after retries".to_string()
+        }
+        "content_filtered" => {
+            "paused because the model provider's safety filter blocked the next output".to_string()
+        }
+        "awaiting_approval" => "paused while waiting for your approval".to_string(),
+        _ => "reached the step budget for this turn".to_string(),
+    }
+}
+
 fn escape_untrusted_closing_tag(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     let needle = "</untrusted_tool_output";
@@ -6457,6 +6735,26 @@ fn escape_untrusted_closing_tag(raw: &str) -> String {
         idx = abs + needle.len();
     }
     out.push_str(&raw[idx..]);
+    out
+}
+
+fn neutralize_untrusted_envelope_tags(raw: &str) -> String {
+    let step1 = escape_untrusted_closing_tag(raw);
+    let lower = step1.to_ascii_lowercase();
+    let needle = "<untrusted_tool_output";
+    if !lower.contains(needle) {
+        return step1;
+    }
+    let mut out = String::with_capacity(step1.len() + 16);
+    let mut idx = 0usize;
+    while let Some(pos) = lower[idx..].find(needle) {
+        let abs = idx + pos;
+        out.push_str(&step1[idx..abs]);
+        out.push_str("&lt;");
+        out.push_str(&step1[abs + 1..abs + needle.len()]);
+        idx = abs + needle.len();
+    }
+    out.push_str(&step1[idx..]);
     out
 }
 
@@ -6892,6 +7190,7 @@ struct LlmStepOutput {
     finish_reason: Option<String>,
     finish_message: Option<String>,
     block_reason: Option<String>,
+    stream_error: Option<String>,
 }
 
 struct ParsedToolCall {
@@ -9169,5 +9468,114 @@ mod opencode_header_tests {
         let k2 = extract_target_key_from_args(&json!({ "commands": ["grep baz qux.rs"] }));
         assert_ne!(k1, k2);
         assert_ne!(k1, "_");
+    }
+
+    #[test]
+    fn pause_reason_formatting_checkpoint_untrusted_integrity_and_multiturn_effort() {
+        // 1. Dynamic repeat_error_breaker & wall_clock_limit formatting (normal vs marathon).
+        assert_eq!(
+            format_pause_reason_human("repeat_error_breaker", 15 * 60 * 1000, 3),
+            "paused after hitting the same tool error 3 times in a row"
+        );
+        assert_eq!(
+            format_pause_reason_human("repeat_error_breaker", 30 * 60 * 1000, 5),
+            "paused after hitting the same tool error 5 times in a row"
+        );
+        assert_eq!(
+            format_pause_reason_human("wall_clock_limit", 15 * 60 * 1000, 3),
+            "reached the 15-minute run safety timer"
+        );
+        assert_eq!(
+            format_pause_reason_human("wall_clock_limit", 30 * 60 * 1000, 5),
+            "reached the 30-minute run safety timer"
+        );
+
+        // 2. compact_history_at_checkpoint must NEVER slice <untrusted_tool_output> in half or leak raw tail outside tags.
+        let trusted_prefix = "A".repeat(600);
+        let untrusted_payload = format!("{}ATTACKER_TAIL_PAYLOAD", "B".repeat(2_000));
+        let mixed_tool_msg = format!(
+            "[Tool Result: daemon_host_status (OK)]\n{trusted_prefix}\n\n[Tool Result: url_read (OK)]\n<untrusted_tool_output source=\"url_read\">\n{untrusted_payload}\n</untrusted_tool_output>"
+        );
+        let filler = "X".repeat(25_000);
+        let mut history = vec![
+            json!({ "role": "user", "text": "initial request" }),
+            json!({ "role": "assistant", "text": "[Tool Calls: daemon_host_status, url_read]" }),
+            json!({ "role": "user", "text": mixed_tool_msg }),
+            json!({ "role": "assistant", "text": filler.clone() }),
+            json!({ "role": "user", "text": filler.clone() }),
+            json!({ "role": "assistant", "text": filler.clone() }),
+            json!({ "role": "user", "text": filler.clone() }),
+            json!({ "role": "assistant", "text": filler.clone() }),
+            json!({ "role": "user", "text": filler }),
+        ];
+        let mut last_comp = None;
+        let compacted = compact_history_at_checkpoint(&mut history, 1, 8, &mut last_comp);
+        assert_eq!(compacted, 1);
+        assert_eq!(last_comp, Some(8));
+        let compacted_txt = history[2]["text"].as_str().unwrap();
+        let open_count = compacted_txt.matches("<untrusted_tool_output").count();
+        let close_count = compacted_txt.matches("</untrusted_tool_output>").count();
+        assert_eq!(open_count, 1, "must have exactly 1 opening untrusted tag: {compacted_txt}");
+        assert_eq!(close_count, 1, "must have exactly 1 closing untrusted tag: {compacted_txt}");
+        let open_pos = compacted_txt.find("<untrusted_tool_output").unwrap();
+        let close_pos = compacted_txt.find("</untrusted_tool_output>").unwrap();
+        let tail_pos = compacted_txt.find("ATTACKER_TAIL_PAYLOAD").unwrap();
+        assert!(open_pos < tail_pos && tail_pos < close_pos, "untrusted tail must remain strictly inside envelope");
+
+        // 3. Multi-turn confirmation replies (messages.len() > 2) must NOT be downgraded to minimal thinking!
+        for reply in ["yes", "ok", "تمام", "proceed"] {
+            let mut req = TurnStartRequest {
+                turn_id: "turn_mt_1".into(),
+                space_id: "sp1".into(),
+                chat_id: "ch1".into(),
+                trigger_msg_id: None,
+                assistant_msg_id: "m3".into(),
+                chat_title: None,
+                dialect: "gemini".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                model_id: "gemini-4-helium".into(),
+                provider_label: None,
+                provider_key: "local_none".into(),
+                system_prompt: String::new(),
+                messages: vec![
+                    TurnInputMessage { role: "user".into(), text: "Plan the database migration carefully".into() },
+                    TurnInputMessage { role: "assistant".into(), text: "Here is my 5-step migration plan. Proceed?".into() },
+                    TurnInputMessage { role: "user".into(), text: reply.into() },
+                ],
+                tools: vec![],
+                extended_tools: vec![],
+                max_steps: 4,
+                marathon: false,
+                thinking_effort: Some("high".into()),
+                ephemeral: false,
+                notify_policy: "every_turn".into(),
+                notify_threshold_secs: 15,
+                phone_connected: false,
+                browser_autonomy: "ask".into(),
+                approval_policy: None,
+                client_created_at_ms: None,
+                headless: false,
+                initial_tainted: false,
+                spawn_depth: 0,
+                max_thread_spawn_depth: 2,
+                allowed_tools: vec![],
+                routine_id: None,
+            };
+            optimize_turn_request_for_cache_and_tokens(&mut req);
+            assert_eq!(
+                req.thinking_effort.as_deref(),
+                Some("high"),
+                "multi-turn reply '{reply}' must NOT downgrade thinking effort"
+            );
+        }
+
+        // 4. Mid-stream SSE error extraction handles structured error objects and redacts secrets.
+        let sse_err = extract_sse_error_message(&json!({
+            "error": { "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for Bearer secret_token_123456" }
+        }))
+        .expect("should extract stream error");
+        assert!(sse_err.contains("429"));
+        assert!(sse_err.contains("RESOURCE_EXHAUSTED"));
+        assert!(!sse_err.contains("secret_token_123456"));
     }
 }
