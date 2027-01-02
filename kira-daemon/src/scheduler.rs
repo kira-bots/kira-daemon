@@ -2729,6 +2729,7 @@ impl RoutineScheduler {
             tools,
             extended_tools: Vec::new(),
             max_steps: cfg.max_steps.unwrap_or(32).clamp(1, 64),
+            marathon: false,
             thinking_effort: cfg.effort.clone().or(profile.default_effort),
             ephemeral: false,
             notify_policy: "every_turn".to_string(),

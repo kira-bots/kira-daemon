@@ -25,7 +25,8 @@ const MAX_DELTAS_PER_TURN: usize = 512;
 const PHONE_BRIDGE_TIMEOUT_SECS: u64 = 10;
 const EMPTY_RESPONSE_RETRY_DELAYS_MS: &[u64] = &[1_000, 2_500];
 const MAX_TURN_WALL_CLOCK_MS: i64 = 15 * 60 * 1000;
-const HARD_MAX_TURN_STEPS: usize = 120;
+const MAX_MARATHON_WALL_CLOCK_MS: i64 = 30 * 60 * 1000;
+const HARD_MAX_TURN_STEPS: usize = 200;
 const DEFAULT_MAX_TURN_STEPS: usize = 64;
 const TERMINAL_TURN_TTL_MS: i64 = 5 * 60 * 1000;
 const MAX_CACHED_TURNS: usize = 256;
@@ -148,6 +149,10 @@ pub struct TurnStartRequest {
     pub extended_tools: Vec<TurnToolSpec>,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
+    /// True when the user tapped "Continue until finished" (raises step/wall-clock ceilings &
+    /// repeat-error recovery tolerance so long multi-step tasks finish without spurious pauses).
+    #[serde(default)]
+    pub marathon: bool,
     #[serde(default)]
     pub thinking_effort: Option<String>,
     #[serde(default)]
@@ -1251,7 +1256,17 @@ impl TurnRunner {
             return;
         }
         optimize_turn_request_for_cache_and_tokens(&mut req);
-        let max_steps = req.max_steps.clamp(1, HARD_MAX_TURN_STEPS);
+        let max_steps = if req.marathon {
+            req.max_steps.max(160).clamp(1, HARD_MAX_TURN_STEPS)
+        } else {
+            req.max_steps.clamp(1, HARD_MAX_TURN_STEPS)
+        };
+        let wall_clock_limit_ms = if req.marathon {
+            MAX_MARATHON_WALL_CLOCK_MS
+        } else {
+            MAX_TURN_WALL_CLOCK_MS
+        };
+        let repeat_error_trip_threshold: usize = if req.marathon { 5 } else { 3 };
         let turn_started_ms = now_unix_millis();
         let initial_history_len = req.messages.len();
         let mut history: Vec<Value> = req
@@ -1278,7 +1293,7 @@ impl TurnRunner {
         let mut batch_nudge_sent = false;
 
         for step in 0..max_steps {
-            if step > 0 && now_unix_millis().saturating_sub(turn_started_ms) >= MAX_TURN_WALL_CLOCK_MS {
+            if step > 0 && now_unix_millis().saturating_sub(turn_started_ms) >= wall_clock_limit_ms {
                 paused_reason = Some("wall_clock_limit".to_string());
                 break;
             }
@@ -1424,6 +1439,7 @@ impl TurnRunner {
                     let mut hit_repeated_error = false;
                     let mut repeat_breaker_hints: Vec<String> = Vec::new();
                     let mut repeat_breaker_tripped = false;
+                    let mut step_error_keys: HashSet<(String, String, String)> = HashSet::new();
                     let mut approval_timed_out = false;
                     for tc in out.tool_calls {
                         let tool_started = now_unix_millis();
@@ -1483,24 +1499,31 @@ impl TurnRunner {
                                 .collect();
                         let clip_limit = tool_result_clip_limit(&tc.name);
 
-                        // Deterministic repeat-error circuit breaker keyed by `(tool_name, target_key, error_code)`.
+                        // Deterministic consecutive repeat-error circuit breaker keyed by `(tool_name, target_key, error_code)`.
+                        // Tracks CONSECUTIVE step-level streaks so scattered non-zero shell exits or transient
+                        // batch arg typos across a 40-step run do not prematurely pause healthy progress!
                         let err_entries = extract_error_entries(&tc.name, &tc.args, &res_json, is_err);
-                        if err_entries.is_empty() {
-                            let ok_target = extract_target_key_from_args(&tc.args);
-                            repeat_error_counts.retain(|(et, tk, _), _| !(et == &tc.name && tk == &ok_target));
-                        } else {
-                            for (err_tool, target_key, err_code) in err_entries {
-                                let key = (err_tool.clone(), target_key.clone(), err_code.clone());
-                                let count = repeat_error_counts.entry(key).or_insert(0);
-                                *count += 1;
-                                if *count == 2 {
-                                    repeat_breaker_hints.push(format!(
-                                        "[System Notice: Error '{}' repeated twice for {}({}). Do NOT retry the same failing call; change approach or explain the blocker directly to the user.]",
-                                        err_code, err_tool, target_key
-                                    ));
-                                } else if *count >= 3 {
-                                    repeat_breaker_tripped = true;
-                                }
+                        for (err_tool, target_key, err_code) in err_entries {
+                            // Transient JSON arg formatting errors inside `tool_batch` emit a hint instead of
+                            // tripping the hard circuit breaker so the model can immediately fix formatting.
+                            if err_code == "invalid_item_args" {
+                                repeat_breaker_hints.push(format!(
+                                    "[System Notice: tool_batch item '{}' had malformed args JSON. Pass args as a JSON object (not an unescaped multi-line string) or call {} directly.]",
+                                    target_key, err_tool
+                                ));
+                                continue;
+                            }
+                            let key = (err_tool.clone(), target_key.clone(), err_code.clone());
+                            step_error_keys.insert(key.clone());
+                            let count = repeat_error_counts.entry(key).or_insert(0);
+                            *count += 1;
+                            if *count == 2 || (req.marathon && *count == 4) {
+                                repeat_breaker_hints.push(format!(
+                                    "[System Notice: Error '{}' repeated {} times consecutively for {}({}). Switch strategy, inspect what is blocking progress, or use a different tool/command.]",
+                                    err_code, *count, err_tool, target_key
+                                ));
+                            } else if *count >= repeat_error_trip_threshold {
+                                repeat_breaker_tripped = true;
                             }
                         }
 
@@ -1565,6 +1588,14 @@ impl TurnRunner {
                         break;
                     }
 
+                    // Reset repeat-error streaks for any error key that did NOT occur on this step
+                    // (ensuring only truly consecutive identical failures trip the breaker).
+                    if step_error_keys.is_empty() {
+                        repeat_error_counts.clear();
+                    } else {
+                        repeat_error_counts.retain(|k, _| step_error_keys.contains(k));
+                    }
+
                     if !out.text.trim().is_empty() {
                         history.push(json!({ "role": "assistant", "text": out.text }));
                     }
@@ -1605,7 +1636,7 @@ impl TurnRunner {
                             || tc.name == "daemon_workspace_exec"
                             || tc.name == "daemon_exec";
                         if is_untrusted {
-                            let safe_clipped = clipped.replace("</untrusted_tool_output", "&lt;/untrusted_tool_output");
+                            let safe_clipped = escape_untrusted_closing_tag(&clipped);
                             tool_summary_block.push_str(&format!(
                                 "[Tool Result: {} ({})]\n<untrusted_tool_output source=\"{}\">\n{}\n</untrusted_tool_output>\n\n",
                                 tc.name, status_tag, tc.name, safe_clipped
@@ -2928,20 +2959,23 @@ impl TurnRunner {
                 any_mutating = true;
             }
             let parsed_args = match item.get("args").or_else(|| item.get("arguments")) {
-                None | Some(Value::Null) => Ok(json!({})),
-                Some(Value::Object(m)) => Ok(Value::Object(m.clone())),
-                Some(Value::String(s)) => {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        Ok(json!({}))
-                    } else {
-                        match serde_json::from_str::<Value>(trimmed) {
-                            Ok(Value::Object(m)) => Ok(Value::Object(m)),
-                            Ok(_) => Err("args string must decode to a JSON object".to_string()),
-                            Err(e) => Err(format!("invalid JSON in item args string: {e}")),
+                None | Some(Value::Null) => {
+                    // Fallback for flat batch items where tool parameters sit alongside `tool`/`id`.
+                    let mut inferred = serde_json::Map::new();
+                    if let Some(obj) = item.as_object() {
+                        for (k, v) in obj {
+                            if !matches!(
+                                k.as_str(),
+                                "id" | "tool" | "name" | "args" | "arguments" | "path" | "pick_fields" | "pickFields" | "max_chars" | "maxChars"
+                            ) {
+                                inferred.insert(k.clone(), v.clone());
+                            }
                         }
                     }
+                    Ok(Value::Object(inferred))
                 }
+                Some(Value::Object(m)) => Ok(Value::Object(m.clone())),
+                Some(Value::String(s)) => parse_batch_item_args_string(s),
                 Some(_) => Err("args must be a JSON object or JSON object string".to_string()),
             };
             let inner_max = parsed_args
@@ -5066,34 +5100,7 @@ impl TurnRunner {
         let endpoint_hint = format!("{model_path}:streamGenerateContent");
 
         let (stable_system, volatile_suffix) = split_prompt_prefix(&req.system_prompt);
-        let mut contents: Vec<Value> = history
-            .iter()
-            .map(|m| {
-                let role = if m["role"].as_str() == Some("assistant") {
-                    "model"
-                } else {
-                    "user"
-                };
-                json!({
-                    "role": role,
-                    "parts": [{ "text": m["text"].as_str().unwrap_or("") }],
-                })
-            })
-            .collect();
-        // P2-4: Pin volatile memories suffix to the original user message (within `req.messages.len()`)
-        // so multi-step tool turns never move the suffix onto synthetic tool-result messages and bust KV cache!
-        if let Some(volatile) = volatile_suffix {
-            let orig_len = req.messages.len().min(contents.len());
-            if let Some(orig_user) = contents[..orig_len]
-                .iter_mut()
-                .rev()
-                .find(|c| c["role"].as_str() == Some("user"))
-            {
-                if let Some(parts) = orig_user.get_mut("parts").and_then(Value::as_array_mut) {
-                    parts.push(json!({ "text": format!("\n\n{volatile}") }));
-                }
-            }
-        }
+        let contents = build_merged_gemini_contents(history, req.messages.len(), volatile_suffix);
 
         let mut body = json!({
             "contents": contents,
@@ -6379,10 +6386,144 @@ fn clip_tool_result_with_marker(raw: &str, max_chars: usize) -> String {
     )
 }
 
+fn escape_untrusted_closing_tag(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let needle = "</untrusted_tool_output";
+    if !lower.contains(needle) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut idx = 0usize;
+    while let Some(pos) = lower[idx..].find(needle) {
+        let abs = idx + pos;
+        out.push_str(&raw[idx..abs]);
+        out.push_str("&lt;");
+        out.push_str(&raw[abs + 1..abs + needle.len()]);
+        idx = abs + needle.len();
+    }
+    out.push_str(&raw[idx..]);
+    out
+}
+
+/// Repairs literal unescaped control characters (`\n`, `\r`, `\t`) inside JSON string literals
+/// (commonly produced when an LLM embeds a multi-line shell command inside a JSON-encoded `args` string).
+fn repair_json_string_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if in_str {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                out.push(ch);
+                in_str = false;
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else if ch == '\t' {
+                out.push_str("\\t");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_str = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_batch_item_args_string(s: &str) -> Result<Value, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(m)) => Ok(Value::Object(m)),
+        Ok(_) => Err("args string must decode to a JSON object".to_string()),
+        Err(orig_err) => {
+            let repaired = repair_json_string_control_chars(trimmed);
+            match serde_json::from_str::<Value>(&repaired) {
+                Ok(Value::Object(m)) => Ok(Value::Object(m)),
+                _ => Err(format!(
+                    "invalid JSON in item args string ({orig_err}); pass args as a JSON object or call the tool directly"
+                )),
+            }
+        }
+    }
+}
+
+/// Builds Gemini `contents` by attaching any volatile suffix to the original user turn as a distinct
+/// `part` (never mutating raw user message text) and merging consecutive same-role messages into
+/// separate `parts` (preventing consecutive `user` turns when tool results follow a user turn).
+fn build_merged_gemini_contents(
+    history: &[Value],
+    orig_msg_count: usize,
+    volatile_suffix: Option<&str>,
+) -> Vec<Value> {
+    let orig_len = orig_msg_count.min(history.len());
+    let orig_user_idx = history[..orig_len]
+        .iter()
+        .rposition(|m| m["role"].as_str() != Some("assistant"));
+
+    let mut merged: Vec<Value> = Vec::with_capacity(history.len());
+    for (idx, m) in history.iter().enumerate() {
+        let role = if m["role"].as_str() == Some("assistant") {
+            "model"
+        } else {
+            "user"
+        };
+        let txt = m["text"].as_str().unwrap_or("");
+        let mut msg_parts: Vec<Value> = vec![json!({ "text": txt })];
+        if Some(idx) == orig_user_idx {
+            if let Some(volatile) = volatile_suffix {
+                msg_parts.push(json!({ "text": format!("\n\n{volatile}") }));
+            }
+        }
+        if let Some(last) = merged.last_mut() {
+            if last["role"].as_str() == Some(role) {
+                if let Some(parts_arr) = last.get_mut("parts").and_then(Value::as_array_mut) {
+                    parts_arr.extend(msg_parts);
+                    continue;
+                }
+            }
+        }
+        merged.push(json!({
+            "role": role,
+            "parts": msg_parts,
+        }));
+    }
+    merged
+}
+
 fn extract_target_key_from_args(args: &Value) -> String {
-    for k in ["script_id", "scriptId", "id", "routine_id", "routineId", "schedule_id", "url", "path", "command", "source", "ref", "selector", "action"] {
+    for k in [
+        "script_id", "scriptId", "id", "routine_id", "routineId", "schedule_id",
+        "tool_name", "toolName", "url", "path", "command", "source", "ref", "selector", "action",
+    ] {
         if let Some(s) = args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             return s.chars().take(64).collect();
+        }
+    }
+    if let Some(cmds) = args.get("commands").and_then(Value::as_array) {
+        let joined: String = cmds
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(";");
+        if !joined.is_empty() {
+            return joined.chars().take(64).collect();
         }
     }
     "_".to_string()
@@ -6839,6 +6980,7 @@ mod tests {
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
                 extended_tools: vec![],
+                marathon: false,
                 routine_id: None,
             })
             .await
@@ -7043,6 +7185,7 @@ mod tests {
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
                 extended_tools: vec![],
+                marathon: false,
                 routine_id: None,
             })
             .await
@@ -7192,6 +7335,7 @@ mod tests {
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
                 extended_tools: vec![],
+                marathon: false,
                 routine_id: None,
             })
             .await
@@ -7356,6 +7500,7 @@ mod tests {
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
                 extended_tools: vec![],
+                marathon: false,
                 routine_id: None,
             })
             .await
@@ -7512,6 +7657,7 @@ mod tests {
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
                 extended_tools: vec![],
+                marathon: false,
                 routine_id: None,
             })
             .await
@@ -7609,6 +7755,7 @@ mod tests {
             max_thread_spawn_depth: 2,
             allowed_tools: vec![],
             extended_tools: vec![],
+            marathon: false,
             routine_id: None,
         };
         let (seq_tx, _seq_rx) = watch::channel(0u64);
@@ -7999,6 +8146,7 @@ mod tests {
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
                 extended_tools: vec![],
+                marathon: false,
                 routine_id: None,
             })
             .await
@@ -8088,6 +8236,7 @@ mod tests {
                 max_thread_spawn_depth: 2,
                 allowed_tools: vec![],
                 extended_tools: vec![],
+                marathon: false,
                 routine_id: None,
             })
             .await
@@ -8472,6 +8621,7 @@ mod opencode_header_tests {
             max_thread_spawn_depth: 2,
             allowed_tools: vec![],
             extended_tools: vec![],
+            marathon: false,
             routine_id: None,
         };
         let (seq_tx, _) = watch::channel(0u64);
@@ -8595,6 +8745,7 @@ mod opencode_header_tests {
             tools: legacy_tools,
             extended_tools: vec![],
             max_steps: 4,
+            marathon: false,
             thinking_effort: Some("high".into()),
             ephemeral: false,
             notify_policy: "every_turn".into(),
@@ -8816,6 +8967,7 @@ mod opencode_header_tests {
                 TurnToolSpec { name: "daemon_mcp_status".into(), description: "Status".into(), input_schema: json!({"type":"object","properties":{"server_id":{"type":"string"}}}) },
             ],
             max_steps: 4,
+            marathon: false,
             thinking_effort: None,
             ephemeral: false,
             notify_policy: "every_turn".into(),
@@ -8924,5 +9076,43 @@ mod opencode_header_tests {
         assert!(!ok_v["structured"]["leaked"].as_str().unwrap().contains("sk-proj-secret"), "structured must be redacted");
 
         server_task.abort();
+    }
+
+    #[test]
+    fn gemini_contents_merge_untrusted_escape_and_multiline_batch_args_repair() {
+        // 1. Consecutive `user` turns (original user + tool result + wrap-up) merge into one `user` Content with separate parts!
+        let history = vec![
+            json!({ "role": "user", "text": "check status" }),
+            json!({ "role": "user", "text": "[Tool Result: daemon_host_status (OK)]\n{\"ok\":true}" }),
+            json!({ "role": "assistant", "text": "All good" }),
+            json!({ "role": "user", "text": "continue" }),
+        ];
+        let merged = build_merged_gemini_contents(&history, 1, Some("## Retrieved Memories\n- mem1"));
+        assert_eq!(merged.len(), 3, "consecutive user messages must merge into 1 content entry");
+        assert_eq!(merged[0]["role"], json!("user"));
+        let p0 = merged[0]["parts"].as_array().unwrap();
+        assert_eq!(p0.len(), 3);
+        assert_eq!(p0[0]["text"], json!("check status"));
+        assert!(p0[1]["text"].as_str().unwrap().contains("mem1"));
+        assert!(p0[2]["text"].as_str().unwrap().starts_with("[Tool Result:"));
+        assert_eq!(merged[1]["role"], json!("model"));
+        assert_eq!(merged[2]["role"], json!("user"));
+
+        // 2. Case-insensitive untrusted closing tag escaping preserves opening tags and neutralizes mixed-case closing tags.
+        let escaped = escape_untrusted_closing_tag("ok </untrusted_tool_output> and </UnTrUsTeD_tOoL_oUtPuT>");
+        assert!(!escaped.to_ascii_lowercase().contains("</untrusted_tool_output"));
+        assert!(escaped.contains("&lt;/untrusted_tool_output>"));
+        assert!(escaped.contains("&lt;/UnTrUsTeD_tOoL_oUtPuT>"));
+
+        // 3. Multi-line shell command inside JSON-encoded tool_batch args repairs cleanly.
+        let raw_args = "{\"command\": \"echo line1\necho line2\tindented\"}";
+        let repaired = parse_batch_item_args_string(raw_args).expect("multiline JSON string args should repair");
+        assert_eq!(repaired["command"], json!("echo line1\necho line2\tindented"));
+
+        // 4. Target key distinguishes distinct `commands: [...]` arrays and `tool_name` values.
+        let k1 = extract_target_key_from_args(&json!({ "commands": ["grep foo bar.rs"] }));
+        let k2 = extract_target_key_from_args(&json!({ "commands": ["grep baz qux.rs"] }));
+        assert_ne!(k1, k2);
+        assert_ne!(k1, "_");
     }
 }
